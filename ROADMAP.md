@@ -3,12 +3,14 @@
 Goal: one command trains a splat from posed images, and one command renders it,
 on NVIDIA, AMD and Apple GPUs.
 
-Two rules apply to every milestone:
+Everything users run is pure Mojo. Two rules apply to every milestone:
 
 - **Portable from the start.** A kernel is done when it passes its checks on
   NVIDIA and compiles for AMD. Results on real AMD and Apple devices are
   recorded in the README as they come in.
 - **Checked against an independent reference**, as the current kernels are.
+  PyTorch and gsplat serve as development-only references for images and
+  gradients. Users never install them.
 
 ## 1. Render standard splats at any size
 
@@ -35,8 +37,8 @@ Done when every parameter's gradient passes both checks.
 - [ ] Densification, pruning and opacity reset
 - [ ] PLY export, PSNR/SSIM evaluation, `train` and `render` commands
 
-Done when a Mip-NeRF 360 scene trains to published 3DGS quality. The loop is
-native Mojo, because MAX's PyTorch bridge accepts only CUDA and CPU tensors.
+Done when a Mip-NeRF 360 scene trains to published 3DGS quality. The
+whole loop is native Mojo.
 
 ## 4. First release
 
@@ -46,5 +48,6 @@ native Mojo, because MAX's PyTorch bridge accepts only CUDA and CPU tensors.
 
 ## Later
 
-Performance tuning, a viewer, PyTorch autograd bindings, anti-aliasing, MCMC
-densification, other camera models.
+A thin, optional PyTorch wrapper for researchers once gradients work;
+performance tuning, a viewer, anti-aliasing, MCMC densification, other camera
+models.

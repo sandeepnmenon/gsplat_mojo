@@ -1,7 +1,7 @@
 name: CI
 
-# GitHub-hosted runners have no GPU, so this covers formatting, compilation and
-# packaging. Run the GPU checks in the README locally before merging.
+# GitHub-hosted runners have no GPU, so this covers formatting and
+# compilation. Run the GPU checks in the README locally before merging.
 on:
   pull_request:
   push:
@@ -44,21 +44,3 @@ jobs:
                 -I . -I tests "tests/$test.mojo" -o "$RUNNER_TEMP/$test"
             done
           done
-
-  python:
-    name: Python package
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
-      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6
-        with:
-          version: "0.12.5"
-      - name: Build and test the wheel
-        run: |
-          uv build --wheel
-          uv venv --python 3.13 .venv-wheel
-          uv pip install --python .venv-wheel/bin/python \
-            --index https://whl.modular.com/nightly/simple/ --prerelease allow \
-            dist/*.whl "pytest>=8.3,<9"
-          .venv-wheel/bin/python -m pytest -m "not gpu"

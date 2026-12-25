@@ -61,6 +61,7 @@ from gsplat_kernels.config import (
     layout_viewmats,
 )
 from gsplat_kernels.rasterize import rasterize_to_pixels_from_world_3dgs_fwd
+from gsplat_kernels.render import render
 from gsplat_kernels.spherical_harmonics import compute_colors_from_sh
 from gsplat_kernels.intersect import (
     KEY_MAX,
@@ -428,6 +429,42 @@ def main() raises:
     )
     ctx.enqueue_copy(dst_buf=tileoff_h, src_buf=tileoff_buf)
     ctx.synchronize()
+
+    # ---- the library entry point ------------------------------------------
+    # The stages are driven one by one above because the sampled check needs
+    # their intermediates. `render` must produce exactly the same image.
+    var lib_colors_buf = ctx.enqueue_create_buffer[DTYPE](
+        C * IMG_H * IMG_W * CDIM
+    )
+    var lib_alphas_buf = ctx.enqueue_create_buffer[DTYPE](C * IMG_H * IMG_W)
+    lib_colors_buf.enqueue_fill(-1.0)
+    lib_alphas_buf.enqueue_fill(-1.0)
+    render(
+        ctx,
+        n_gauss,
+        means,
+        quats,
+        scales,
+        colors,
+        opacities,
+        viewmats0,
+        ks,
+        TileTensor(lib_colors_buf, layout_render_colors),
+        TileTensor(lib_alphas_buf, layout_render_alphas),
+    )
+    ctx.synchronize()
+    var lib_diff = 0
+    with renders_buf.map_to_host() as want, lib_colors_buf.map_to_host() as got:
+        for i in range(C * IMG_H * IMG_W * CDIM):
+            if want[i] != got[i]:
+                lib_diff += 1
+    with alphas_buf.map_to_host() as want, lib_alphas_buf.map_to_host() as got:
+        for i in range(C * IMG_H * IMG_W):
+            if want[i] != got[i]:
+                lib_diff += 1
+    print("  render() vs staged pipeline:", lib_diff, "differing values")
+    if lib_diff != 0:
+        raise Error("render() does not reproduce the staged pipeline")
 
     # ---- write the image -------------------------------------------------
     var pixels = List[UInt8](capacity=IMG_W * IMG_H * 3)

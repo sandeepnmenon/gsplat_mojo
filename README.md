@@ -2,7 +2,7 @@
 
 3D Gaussian Splatting in [Mojo](https://www.modular.com/mojo). The goal is to
 **train and render splats on any GPU from one codebase**: posed images in,
-`.ply` out, with no CUDA code.
+`.ply` out, in pure Mojo, with no CUDA, Python or PyTorch to install.
 
 **Status: early.** Rendering works; training is not written yet. See the
 [roadmap](ROADMAP.md).
@@ -41,7 +41,6 @@ load PLY -> spherical harmonics -> project and count -> prefix sum
 |---|---|
 | `gsplat/gsplat_kernels/` | The Mojo package: loader, binning, sort, rasterizer |
 | `gsplat/tests/` | Self-checking programs, one per stage |
-| `src/gsplat_mojo/` | Experimental PyTorch binding (CUDA only, inference only) |
 
 Current limits: 1024x768 output, one camera, at most 400,000 gaussians. Pixels
 are shaded by ray/gaussian intersection rather than the usual 2D (EWA)
@@ -61,17 +60,10 @@ pixi run render-ply   # real scene: float64 reference on 4,096 sampled pixels
 pixi run mojo format gsplat_kernels tests
 ```
 
-For the PyTorch binding, run from the repository root:
-
-```bash
-uv run --extra test pytest
-uv run python driver.py
-```
-
 ## Related projects
 
 - [gsplat](https://github.com/nerfstudio-project/gsplat): the CUDA + PyTorch
-  library whose conventions this project follows.
+  library this project will be checked against during development.
 - [mojosplat](https://github.com/bertaveira/mojosplat): another Mojo
   implementation, with training.
 - [Brush](https://github.com/ArthurBrussee/brush): cross-platform training in
