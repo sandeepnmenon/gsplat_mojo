@@ -6,7 +6,7 @@ gaussian index, so the file is reproducible, carries no third-party data, and
 lets the caller check the loader against the values that went in.
 """
 
-from std.math import cos, exp, floor, pi, sin, sqrt
+from std.math import cos, floor, pi, sin, sqrt
 
 from gsplat_kernels.vec import Vec3
 
@@ -134,8 +134,7 @@ def write_sample_ply(path: String) raises:
     var bytes = List[UInt8](capacity=len(data) * 4)
     var raw = data.unsafe_ptr().unsafe_bitcast[UInt8]()
     for i in range(len(data) * 4):
-        bytes.append(raw[unsafe_offset=i])
-    var f = open(path, "w")
-    f.write(header)
-    f.write_bytes(bytes)
-    f.close()
+        bytes.append(raw.unsafe_offset(i)[])
+    with open(path, "w") as f:
+        f.write(header)
+        f.write_bytes(bytes)

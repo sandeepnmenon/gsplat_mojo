@@ -10,21 +10,24 @@ Degree 0 reduces to `C0 * c0 + 0.5`, exactly the constant-colour path, so a
 degree-0 file renders identically whether or not this pass runs.
 """
 
-from std.gpu import block_idx, global_idx
-from std.math import sqrt
-from layout import TileTensor
+from std.math import ceildiv
+from max.gpu import block_idx, global_idx
+from max.gpu.host import DeviceContext
+from layout import ImmTileTensor, MutTileTensor
 
 from gsplat_kernels.config import (
     CDIM,
     DTYPE,
-    SH_COEFFS,
-    layout_cn_cdim,
-    layout_n3,
-    layout_sh,
-    layout_viewmats,
+    TPB,
+    LayoutC44,
+    LayoutCN3,
+    LayoutN3,
+    LayoutNK3,
 )
-from gsplat_kernels.utils_t import Mat3, transpose
+from gsplat_kernels.utils_t import load_pose
 from gsplat_kernels.vec import Vec3
+
+comptime SH_DEGREE_MAX = 3  # what the reference trainer emits at most
 
 # Real spherical harmonic basis constants, matching the reference 3DGS.
 comptime SH_C0: Float32 = 0.28209479177387814
@@ -43,53 +46,29 @@ comptime SH_C3_5: Float32 = 1.445305721320277
 comptime SH_C3_6: Float32 = -0.5900435899266435
 
 
-def _sh_coeff(
-    sh: TileTensor[DTYPE, type_of(layout_sh), MutAnyOrigin], g: Int, i: Int
-) -> Vec3:
-    return Vec3(
-        rebind[Scalar[DTYPE]](sh[g, i, 0]),
-        rebind[Scalar[DTYPE]](sh[g, i, 1]),
-        rebind[Scalar[DTYPE]](sh[g, i, 2]),
-    )
+def _sh_coeff(sh: ImmTileTensor[DTYPE, LayoutNK3, _], g: Int, i: Int) -> Vec3:
+    comptime assert sh.flat_rank == 3
+    return Vec3(sh[g, i, 0], sh[g, i, 1], sh[g, i, 2])
 
 
-def compute_colors_from_sh(
-    sh: TileTensor[
-        DTYPE, type_of(layout_sh), MutAnyOrigin
-    ],  # [N, SH_COEFFS, 3]
-    means: TileTensor[DTYPE, type_of(layout_n3), MutAnyOrigin],
-    viewmats: TileTensor[DTYPE, type_of(layout_viewmats), MutAnyOrigin],
-    colors: TileTensor[DTYPE, type_of(layout_cn_cdim), MutAnyOrigin],
-    n_gaussians: Int32,
+def eval_sh(
+    sh: ImmTileTensor[DTYPE, LayoutNK3, ImmUnsafeUntrackedOrigin],
+    means: ImmTileTensor[DTYPE, LayoutN3, ImmUnsafeUntrackedOrigin],
+    viewmats: ImmTileTensor[DTYPE, LayoutC44, ImmUnsafeUntrackedOrigin],
+    colors: MutTileTensor[DTYPE, LayoutCN3, MutUnsafeUntrackedOrigin],
     degree: Int32,
 ):
-    comptime assert sh.flat_rank == 3
+    comptime assert means.flat_rank == 2
     comptime assert colors.flat_rank == 3
     comptime assert CDIM == 3, "SH evaluation assumes RGB"
 
-    var g = Int(global_idx.x)
-    var cid = Int(block_idx.y)
-    if g >= Int(n_gaussians):
+    var g = global_idx.x
+    var cid = block_idx.y
+    if g >= Int(means.dim[0]()):
         return
 
-    # Camera centre in world space: viewmats is world -> camera, so the eye is
-    # at -R^T t.
-    var rot = Mat3()
-    comptime for r in range(3):
-        comptime for c in range(3):
-            rot[r, c] = rebind[Scalar[DTYPE]](viewmats[cid, r, c])
-    var tv = Vec3(
-        rebind[Scalar[DTYPE]](viewmats[cid, 0, 3]),
-        rebind[Scalar[DTYPE]](viewmats[cid, 1, 3]),
-        rebind[Scalar[DTYPE]](viewmats[cid, 2, 3]),
-    )
-    var eye = -(transpose(rot) * tv)
-
-    var mean = Vec3(
-        rebind[Scalar[DTYPE]](means[g, 0]),
-        rebind[Scalar[DTYPE]](means[g, 1]),
-        rebind[Scalar[DTYPE]](means[g, 2]),
-    )
+    var eye = load_pose(viewmats, cid).camera_center()
+    var mean = Vec3(means[g, 0], means[g, 1], means[g, 2])
     var d = mean - eye
     var dlen = d.length()
     if dlen > 0.0:
@@ -138,7 +117,39 @@ def compute_colors_from_sh(
     # The trainer's convention: SH encodes colour offset from mid grey, and
     # negative radiance is clipped away.
     comptime for k in range(CDIM):
-        var v = acc[k] + 0.5
-        if v < 0.0:
-            v = 0.0
-        colors[cid, g, k] = v
+        colors[cid, g, k] = max(acc[k] + 0.5, 0.0)
+
+
+def compute_colors_from_sh(
+    ctx: DeviceContext,
+    sh: ImmTileTensor[DTYPE, LayoutNK3, _],
+    means: ImmTileTensor[DTYPE, LayoutN3, _],
+    viewmats: ImmTileTensor[DTYPE, LayoutC44, _],
+    colors: MutTileTensor[DTYPE, LayoutCN3, _],
+    degree: Int,
+) raises:
+    """Enqueue RGB for every (camera, gaussian), using SH up to `degree`.
+
+    `sh` may hold more coefficients than `degree` needs, never fewer.
+    """
+    var n = Int(means.dim[0]())
+    var n_cameras = Int(viewmats.dim[0]())
+    if not 0 <= degree <= SH_DEGREE_MAX:
+        raise Error(t"sh: degree {degree} is outside 0..{SH_DEGREE_MAX}")
+    if Int(sh.dim[1]()) < (degree + 1) * (degree + 1):
+        raise Error(t"sh: too few coefficients for degree {degree}")
+    if (
+        Int(sh.dim[0]()) != n
+        or Int(colors.dim[1]()) != n
+        or Int(colors.dim[0]()) != n_cameras
+    ):
+        raise Error("sh: tensor shapes disagree")
+    ctx.enqueue_function[eval_sh](
+        sh,
+        means,
+        viewmats,
+        colors,
+        Int32(degree),
+        grid_dim=(ceildiv(n, TPB), n_cameras),
+        block_dim=TPB,
+    )

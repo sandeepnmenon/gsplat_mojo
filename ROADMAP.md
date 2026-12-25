@@ -14,9 +14,8 @@ Everything users run is pure Mojo. Two rules apply to every milestone:
 
 ## 1. Render standard splats at any size
 
-- [ ] Runtime image size, gaussian count and camera, replacing the constants in
-      `config.mojo`
-- [ ] Prefix sum without the 1,048,576-element ceiling
+- [x] Runtime image size, gaussian count and cameras
+- [x] Prefix sum without the 1,048,576-element ceiling
 - [ ] EWA projection and shading, so standard 3DGS files render as trained
 - [ ] Reuse scratch buffers between frames
 
