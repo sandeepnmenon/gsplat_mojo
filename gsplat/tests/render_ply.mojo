@@ -1,9 +1,10 @@
 """Render a 3DGS PLY through the full pipeline and check the result.
 
-Loads `assets/christmas_tree.ply`, runs projection -> binning -> depth sort ->
-rasterization on the GPU, writes a PPM, and verifies the output.
+Writes the procedural scene from `sample_scene.mojo` as a PLY, loads it back,
+runs projection -> binning -> depth sort -> rasterization on the GPU, writes a
+PPM, and verifies the loaded values and the image.
 
-A brute-force whole-image reference is not affordable here (329k gaussians x
+A brute-force whole-image reference is not affordable here (300k gaussians x
 786k pixels on the host), so the check is a *sampled* one: a spread of pixels
 is recomputed on the host from the tile lists the GPU actually produced,
 using the independent scalar reference in `refmath.mojo`. That still exercises
@@ -73,10 +74,17 @@ from gsplat_kernels.intersect import (
     scan_block_sums,
     write_tile_offsets,
 )
-from gsplat_kernels.ply import load_ply
+from gsplat_kernels.ply import PlyGaussians, load_ply
 from refmath import _ref_rho2, _ref_rho2_f64
+from sample_scene import (
+    N_SAMPLE,
+    SH_C0,
+    sample_point,
+    sample_rest,
+    write_sample_ply,
+)
 
-comptime PLY_PATH = "../assets/christmas_tree.ply"
+comptime PLY_PATH = "../sample_scene.ply"
 comptime OUT_PATH = "../render.ppm"
 
 # Camera pose carried over from the original driver.py: a 10-degree tilt about
@@ -111,11 +119,40 @@ comptime N_SAMPLES = 4096  # pixels re-derived on the host
 comptime SAMPLE_TOL: Float32 = 1e-3
 
 
+def check_loaded(gs: PlyGaussians) raises:
+    """Compare the loader's output with the values the scene was built from."""
+    if gs.count != N_SAMPLE or gs.sh_coeffs != 4:
+        raise Error("ply: wrong gaussian or coefficient count")
+    var worst: Float32 = 0.0
+    for g in range(0, N_SAMPLE, 97):
+        var p = sample_point(g)
+        var q = p.quat_wxyz()
+        var qn = sqrt((q * q).reduce_add())
+        comptime for k in range(3):
+            worst = max(worst, abs(gs.means[g * 3 + k] - p.mean[k]))
+            worst = max(worst, abs(gs.scales[g * 3 + k] - exp(p.log_scale[k])))
+            worst = max(worst, abs(gs.colors[g * 3 + k] - p.rgb[k]))
+            worst = max(worst, abs(gs.quats[g * 4 + k] - q[k + 1] / qn))
+            worst = max(
+                worst, abs(gs.sh[g * 12 + k] - (p.rgb[k] - 0.5) / SH_C0)
+            )
+            for c in range(3):
+                var want = sample_rest(p, c, k)
+                worst = max(worst, abs(gs.sh[g * 12 + (c + 1) * 3 + k] - want))
+        worst = max(worst, abs(gs.quats[g * 4 + 3] - q[0] / qn))
+        worst = max(worst, abs(gs.opacities[g] - 1.0 / (1.0 + exp(-p.logit))))
+    print("  loader vs generated values: max diff", worst)
+    if worst > 1e-5:
+        raise Error("ply: loaded values do not match the generated scene")
+
+
 def main() raises:
     comptime assert has_accelerator(), "requires a GPU"
 
-    print("loading", PLY_PATH)
+    print("writing and loading", PLY_PATH)
+    write_sample_ply(PLY_PATH)
     var gs = load_ply(PLY_PATH)
+    check_loaded(gs)
     var n_gauss = gs.count
     print(
         "  gaussians:",
@@ -318,19 +355,11 @@ def main() raises:
     var n_isects = Int(total_h[0])
     print("  tile intersections:", n_isects)
 
-    # Pull the resolved colours back for the host reference. At degree 0 these
-    # must equal the loader's constant colours; that equality is checked below.
+    # Pull the SH-resolved colours back for the host reference.
     var colors_view = List[Float32]()
-    var sh_vs_dc: Float32 = 0.0
     with colors_buf.map_to_host() as ch:
-        for g in range(n_gauss):
-            comptime for k in range(CDIM):
-                var v = ch[g * CDIM + k]
-                colors_view.append(v)
-                var d = abs(v - gs.colors[g * CDIM + k])
-                if d > sh_vs_dc:
-                    sh_vs_dc = d
-    print("  SH-resolved vs order-0 colours: max diff", sh_vs_dc)
+        for i in range(n_gauss * CDIM):
+            colors_view.append(ch[i])
     if n_isects <= 0:
         raise Error(
             "nothing intersected the frame — is the camera pointed at the"

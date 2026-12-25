@@ -1,7 +1,7 @@
 """Verify the spherical-harmonic colour pre-pass.
 
-`assets/christmas_tree.ply` is degree 0, so it cannot exercise this path at
-all. This test drives it directly with degree-3 coefficients and checks:
+`render_ply` only reaches degree 1, and has no independent check of the basis.
+This test drives the kernel directly with degree-3 coefficients and checks:
 
   1. degree 0 reduces exactly to `C0 * c0 + 0.5`, the constant-colour path
   2. degree 3 matches a host evaluation whose basis constants are written as
