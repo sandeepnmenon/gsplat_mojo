@@ -36,10 +36,10 @@ def rasterization(
     *,
     renderer: Literal["ewa", "ray"] = "ewa",
 ) -> tuple[torch.Tensor, torch.Tensor, dict[str, object]]:
-    """Render one camera with the inference-only Phase 0 API.
+    """Render one camera with the inference-only API.
 
     ``renderer="ewa"`` intentionally remains unavailable. Callers must opt
-    into the experimental ray renderer and its fixed Phase 0 configuration.
+    into the experimental ray renderer and its fixed configuration.
     """
 
     (

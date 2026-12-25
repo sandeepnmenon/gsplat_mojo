@@ -1,0 +1,64 @@
+name: CI
+
+# GitHub-hosted runners have no GPU, so this covers formatting, compilation and
+# packaging. Run the GPU checks in the README locally before merging.
+on:
+  pull_request:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  kernels:
+    name: Kernels compile for NVIDIA and AMD
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: gsplat
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+      - uses: prefix-dev/setup-pixi@fef5c9568ca6c4ff7707bf840ab0692ba3f08293  # v0.9.0
+        with:
+          pixi-version: v0.50.2
+          manifest-path: gsplat/mojoproject.toml
+          cache: true
+          locked: true
+      - name: Check formatting
+        run: |
+          pixi run mojo format gsplat_kernels tests
+          git diff --exit-code
+      - name: Compile for each GPU family
+        run: |
+          for gpu in sm_89 gfx942 gfx1100 gfx1201; do
+            for test in forward_test intersect_test sh_test render_ply; do
+              echo "== $gpu $test"
+              pixi run mojo build --target-accelerator "$gpu" \
+                -I . -I tests "tests/$test.mojo" -o "$RUNNER_TEMP/$test"
+            done
+          done
+
+  python:
+    name: Python package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6
+        with:
+          version: "0.12.5"
+      - name: Build and test the wheel
+        run: |
+          uv build --wheel
+          uv venv --python 3.13 .venv-wheel
+          uv pip install --python .venv-wheel/bin/python \
+            --index https://whl.modular.com/nightly/simple/ --prerelease allow \
+            dist/*.whl "pytest>=8.3,<9"
+          .venv-wheel/bin/python -m pytest -m "not gpu"

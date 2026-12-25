@@ -1,4 +1,4 @@
-"""Inference-only PyTorch API for the gsplat-mojo Phase 0 renderer."""
+"""Inference-only PyTorch API for the gsplat-mojo renderer."""
 
 from ._api import rasterization
 
