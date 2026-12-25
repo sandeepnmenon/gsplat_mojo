@@ -72,7 +72,6 @@ from gsplat_kernels.intersect import (
     write_tile_offsets,
 )
 from scene import (
-    gauss_color,
     spread_mean,
     spread_opacity,
     spread_quat,

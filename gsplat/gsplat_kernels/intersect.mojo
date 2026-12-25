@@ -36,13 +36,10 @@ from max.gpu.sync import barrier
 from layout import TileTensor, row_major, stack_allocation
 
 from gsplat_kernels.config import (
-    C,
     DTYPE,
     IDTYPE,
     KDTYPE,
     MIN_ALPHA,
-    KEY_BITS,
-    N_MAX,
     RADIX,
     RADIX_BITS,
     RADIX_EPB,
@@ -50,7 +47,6 @@ from gsplat_kernels.config import (
     RADIX_PASSES,
     RADIX_TPB,
     SCAN_BLOCK,
-    SCAN_NUM_BLOCKS,
     SCAN_WIDTH,
     SCAN_STEPS,
     SCAN_WIDTH,
