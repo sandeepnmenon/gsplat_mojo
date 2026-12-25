@@ -7,16 +7,8 @@ so a stray `w` can never contaminate a result.
 """
 
 from std.math import sqrt
-from std.random import random_float64
 
 comptime DTYPE = DType.float32
-
-# Point3 is just an alias for Vec3, but useful for geometric clarity in the code.
-comptime Point3 = Vec3
-
-
-def _random_f32(min_v: Float32, max_v: Float32) -> Float32:
-    return Float32(random_float64(Float64(min_v), Float64(max_v)))
 
 
 @fieldwise_init
@@ -97,56 +89,6 @@ struct Vec3(Copyable, ImplicitlyCopyable, Movable, Writable):
 
     def unit_vector(self) -> Self:
         return self / self.length()
-
-    @staticmethod
-    def random_in_unit_disk() -> Self:
-        while True:
-            var p = Self(_random_f32(-1, 1), _random_f32(-1, 1), 0)
-            if p.length_squared() < 1:
-                return p
-
-    @staticmethod
-    def random(min_v: Float32 = 0.0, max_v: Float32 = 1.0) -> Self:
-        return Self(
-            _random_f32(min_v, max_v),
-            _random_f32(min_v, max_v),
-            _random_f32(min_v, max_v),
-        )
-
-    @staticmethod
-    def random_unit_vector() -> Self:
-        while True:
-            var p = Self.random(-1, 1)
-            var lensq = p.length_squared()
-            if lensq > Float32(1e-30) and lensq <= 1.0:
-                return p / sqrt(lensq)
-
-    @staticmethod
-    def random_on_hemisphere(normal: Vec3) -> Vec3:
-        var on_unit_sphere = Self.random_unit_vector()
-        # In the same hemisphere as the normal
-        if on_unit_sphere.dot(normal) > 0.0:
-            return on_unit_sphere
-        else:
-            return -on_unit_sphere
-
-    def near_zero(self) -> Bool:
-        """Return true if the vector is close to zero in all dimensions."""
-        comptime s = 1e-8
-        return (
-            (abs(self.e[0]) < s)
-            and (abs(self.e[1]) < s)
-            and (abs(self.e[2]) < s)
-        )
-
-    def reflect(self, n: Vec3) -> Vec3:
-        return self - 2 * self.dot(n) * n
-
-    def refract(self, n: Self, etai_over_etat: Float32) -> Self:
-        var cos_theta = min(-self.dot(n), Float32(1.0))
-        var r_out_perp = etai_over_etat * (self + cos_theta * n)
-        var r_out_parallel = -sqrt(abs(1.0 - r_out_perp.length_squared())) * n
-        return r_out_perp + r_out_parallel
 
 
 @fieldwise_init
@@ -230,30 +172,3 @@ struct Vec4(Copyable, ImplicitlyCopyable, Movable, Writable):
 
     def unit_vector(self) -> Self:
         return self / self.length()
-
-    @staticmethod
-    def random(min_v: Float32 = 0.0, max_v: Float32 = 1.0) -> Self:
-        return Self(
-            _random_f32(min_v, max_v),
-            _random_f32(min_v, max_v),
-            _random_f32(min_v, max_v),
-            _random_f32(min_v, max_v),
-        )
-
-    @staticmethod
-    def random_unit_vector() -> Self:
-        while True:
-            var p = Self.random(-1, 1)
-            var lensq = p.length_squared()
-            if lensq > Float32(1e-30) and lensq <= 1.0:
-                return p / sqrt(lensq)
-
-    def near_zero(self) -> Bool:
-        """Return true if the vector is close to zero in all dimensions."""
-        comptime s = 1e-8
-        return (
-            (abs(self.e[0]) < s)
-            and (abs(self.e[1]) < s)
-            and (abs(self.e[2]) < s)
-            and (abs(self.e[3]) < s)
-        )

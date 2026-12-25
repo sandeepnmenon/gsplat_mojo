@@ -50,8 +50,6 @@ from gsplat_kernels.config import (
     layout_cn_f,
     layout_cn_flat,
     layout_cn_i,
-    layout_c2,
-    layout_c6,
     layout_intrinsics,
     layout_isects,
     layout_last_ids,
@@ -158,10 +156,6 @@ struct Render:
         # Scratch the op owns.
         var bg_buf = ctx.enqueue_create_buffer[DTYPE](C * CDIM)
         var masks_buf = ctx.enqueue_create_buffer[IDTYPE](C * N_TILES)
-        var view1_buf = ctx.enqueue_create_buffer[DTYPE](C * 16)
-        var radial_buf = ctx.enqueue_create_buffer[DTYPE](C * 6)
-        var tang_buf = ctx.enqueue_create_buffer[DTYPE](C * 2)
-        var thin_buf = ctx.enqueue_create_buffer[DTYPE](C * 2)
         var counts_buf = ctx.enqueue_create_buffer[IDTYPE](C * N_MAX)
         var offsets_buf = ctx.enqueue_create_buffer[IDTYPE](C * N_MAX)
         var bbox_buf = ctx.enqueue_create_buffer[IDTYPE](C * N_MAX * 4)
@@ -174,19 +168,11 @@ struct Render:
 
         bg_buf.enqueue_fill(0.0)
         masks_buf.enqueue_fill(1)
-        view1_buf.enqueue_fill(0.0)
-        radial_buf.enqueue_fill(0.0)
-        tang_buf.enqueue_fill(0.0)
-        thin_buf.enqueue_fill(0.0)
         counts_buf.enqueue_fill(0)
         ids_buf.enqueue_fill(-1)
 
         var backgrounds = TileTensor(bg_buf, layout_cdim)
         var masks = TileTensor(masks_buf, layout_tiles)
-        var viewmats1 = TileTensor(view1_buf, layout_viewmats)
-        var radial = TileTensor(radial_buf, layout_c6)
-        var tangential = TileTensor(tang_buf, layout_c2)
-        var thin_prims = TileTensor(thin_buf, layout_c2)
         var counts = TileTensor(counts_buf, layout_cn_i)
         var offsets = TileTensor(offsets_buf, layout_cn_i)
         var counts_flat = TileTensor(counts_buf, layout_cn_flat)
@@ -316,7 +302,6 @@ struct Render:
             Int32(C),
             Int32(n_gauss),
             Int32(n_isects),
-            Int32(0),
             means_t,
             quats_t,
             scales_t,
@@ -332,13 +317,7 @@ struct Render:
             Int32(N_TILES_X),
             Int32(N_TILES_Y),
             view_t,
-            viewmats1,
             ks_t,
-            Int32(0),
-            Int32(0),
-            radial,
-            tangential,
-            thin_prims,
             tile_offsets,
             vals,
             render_colors,

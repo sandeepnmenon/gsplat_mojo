@@ -47,8 +47,6 @@ from gsplat_kernels.config import (
     layout_cn_f,
     layout_cn_flat,
     layout_cn_i,
-    layout_c2,
-    layout_c6,
     layout_intrinsics,
     layout_isects,
     layout_last_ids,
@@ -161,11 +159,7 @@ def main() raises:
     var bg_buf = ctx.enqueue_create_buffer[DTYPE](C * CDIM)
     var masks_buf = ctx.enqueue_create_buffer[IDTYPE](C * N_TILES)
     var view0_buf = ctx.enqueue_create_buffer[DTYPE](C * 16)
-    var view1_buf = ctx.enqueue_create_buffer[DTYPE](C * 16)
     var ks_buf = ctx.enqueue_create_buffer[DTYPE](C * 9)
-    var radial_buf = ctx.enqueue_create_buffer[DTYPE](C * 6)
-    var tangential_buf = ctx.enqueue_create_buffer[DTYPE](C * 2)
-    var thin_buf = ctx.enqueue_create_buffer[DTYPE](C * 2)
     var counts_buf = ctx.enqueue_create_buffer[IDTYPE](C * N_MAX)
     var offsets_buf = ctx.enqueue_create_buffer[IDTYPE](C * N_MAX)
     var bbox_buf = ctx.enqueue_create_buffer[IDTYPE](C * N_MAX * 4)
@@ -237,10 +231,6 @@ def main() raises:
     ctx.enqueue_copy(dst_buf=view0_buf, src_buf=view_h)
     ctx.enqueue_copy(dst_buf=ks_buf, src_buf=ks_h)
     ctx.enqueue_copy(dst_buf=masks_buf, src_buf=masks_h)
-    view1_buf.enqueue_fill(0.0)
-    radial_buf.enqueue_fill(0.0)
-    tangential_buf.enqueue_fill(0.0)
-    thin_buf.enqueue_fill(0.0)
     counts_buf.enqueue_fill(0)
 
     var means = TileTensor(means_buf, layout_n3)
@@ -252,11 +242,7 @@ def main() raises:
     var backgrounds = TileTensor(bg_buf, layout_cdim)
     var masks = TileTensor(masks_buf, layout_tiles)
     var viewmats0 = TileTensor(view0_buf, layout_viewmats)
-    var viewmats1 = TileTensor(view1_buf, layout_viewmats)
     var ks = TileTensor(ks_buf, layout_intrinsics)
-    var radial = TileTensor(radial_buf, layout_c6)
-    var tangential = TileTensor(tangential_buf, layout_c2)
-    var thin_prims = TileTensor(thin_buf, layout_c2)
     var counts = TileTensor(counts_buf, layout_cn_i)
     var offsets = TileTensor(offsets_buf, layout_cn_i)
     var counts_flat = TileTensor(counts_buf, layout_cn_flat)
@@ -416,7 +402,6 @@ def main() raises:
         Int32(C),
         Int32(n_gauss),
         Int32(n_isects),
-        Int32(0),
         means,
         quats,
         scales,
@@ -432,13 +417,7 @@ def main() raises:
         Int32(N_TILES_X),
         Int32(N_TILES_Y),
         viewmats0,
-        viewmats1,
         ks,
-        Int32(0),
-        Int32(0),
-        radial,
-        tangential,
-        thin_prims,
         tile_offsets,
         sorted_ids,
         render_colors,

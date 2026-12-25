@@ -1,17 +1,11 @@
 """Matrix / quaternion utilities.
 
-These used to hand back `LayoutTensor`s that pointed at a stack array owned by
-the function that built them, so every returned matrix dangled the moment it
-was returned. They are value types now: `Mat3`/`Mat2` are SIMD-backed, so they
-are returned by value, stay in registers inside GPU kernels, and carry no
-origin to outlive.
+`Mat3` is a SIMD-backed value type: it is returned by value, stays in registers
+inside GPU kernels, and carries no origin to outlive.
 
-Quaternion layout is `(x, y, z, w)` — the vector part in lanes 0..2 and the
-scalar part in lane 3. `quat_to_rotmat` and `rotation_matrix_to_quaternion` are
-inverses of each other under that convention.
+Quaternion layout is `(x, y, z, w)` -- the vector part in lanes 0..2 and the
+scalar part in lane 3.
 """
-
-from std.math import exp, pi, sqrt
 
 from gsplat_kernels.vec import Vec3, Vec4
 
@@ -66,60 +60,6 @@ struct Mat3(Copyable, ImplicitlyCopyable, Movable, Writable):
                 w.write("\n")
 
 
-@fieldwise_init
-struct Mat2(Copyable, ImplicitlyCopyable, Movable, Writable):
-    """Row-major 2x2 matrix: lanes are (a, b, c, d)."""
-
-    var m: SIMD[DTYPE, 4]
-
-    def __init__(out self, a: Float32, b: Float32, c: Float32, d: Float32):
-        self.m = SIMD[DTYPE, 4](a, b, c, d)
-
-    def __getitem__(self, r: Int, c: Int) -> Float32:
-        return self.m[r * 2 + c]
-
-    def __setitem__(mut self, r: Int, c: Int, value: Float32):
-        self.m[r * 2 + c] = value
-
-    def det(self) -> Float32:
-        return self.m[0] * self.m[3] - self.m[1] * self.m[2]
-
-    def write_to(self, mut w: Some[Writer]):
-        w.write(self.m[0], " ", self.m[1], "\n", self.m[2], " ", self.m[3])
-
-
-def rotation_matrix_to_quaternion(m: Mat3) -> Vec4:
-    """Convert a rotation matrix to a quaternion `(x, y, z, w)`."""
-    var q = Vec4()
-    var trace = m[0, 0] + m[1, 1] + m[2, 2]
-    if trace > 0.0:
-        var s = sqrt(trace + 1.0) * 2.0
-        q[3] = 0.25 * s
-        q[0] = (m[2, 1] - m[1, 2]) / s
-        q[1] = (m[0, 2] - m[2, 0]) / s
-        q[2] = (m[1, 0] - m[0, 1]) / s
-    else:
-        if m[0, 0] > m[1, 1] and m[0, 0] > m[2, 2]:
-            var s = sqrt(1.0 + m[0, 0] - m[1, 1] - m[2, 2]) * 2.0
-            q[3] = (m[2, 1] - m[1, 2]) / s
-            q[0] = 0.25 * s
-            q[1] = (m[0, 1] + m[1, 0]) / s
-            q[2] = (m[0, 2] + m[2, 0]) / s
-        elif m[1, 1] > m[2, 2]:
-            var s = sqrt(1.0 + m[1, 1] - m[0, 0] - m[2, 2]) * 2.0
-            q[3] = (m[0, 2] - m[2, 0]) / s
-            q[0] = (m[0, 1] + m[1, 0]) / s
-            q[1] = 0.25 * s
-            q[2] = (m[1, 2] + m[2, 1]) / s
-        else:
-            var s = sqrt(1.0 + m[2, 2] - m[0, 0] - m[1, 1]) * 2.0
-            q[3] = (m[1, 0] - m[0, 1]) / s
-            q[0] = (m[0, 2] + m[2, 0]) / s
-            q[1] = (m[1, 2] + m[2, 1]) / s
-            q[2] = 0.25 * s
-    return q
-
-
 def quat_to_rotmat(q: Vec4) -> Mat3:
     """Convert a quaternion `(x, y, z, w)` to a rotation matrix."""
     var mat = Mat3()
@@ -159,25 +99,3 @@ def matmul3x3(mat1: Mat3, mat2: Mat3) -> Mat3:
                 + mat1[r, 2] * mat2[2, c]
             )
     return mat
-
-
-def g_scalar(
-    cov2d: Mat2,
-    mean_x: Float32,
-    mean_y: Float32,
-    point_x: Float32,
-    point_y: Float32,
-) -> Float32:
-    """Evaluate a normalized 2D gaussian with covariance `cov2d` at a point."""
-    var det = cov2d.det()
-    var inv_a = cov2d[1, 1] / det
-    var inv_b = -cov2d[0, 1] / det
-    var inv_c = -cov2d[1, 0] / det
-    var inv_d = cov2d[0, 0] / det
-    var dx = point_x - mean_x
-    var dy = point_y - mean_y
-    var exponent = -0.5 * (
-        dx * (inv_a * dx + inv_b * dy) + dy * (inv_c * dx + inv_d * dy)
-    )
-    var coeff = 1.0 / (2.0 * Float32(pi) * sqrt(det))
-    return coeff * exp(exponent)
