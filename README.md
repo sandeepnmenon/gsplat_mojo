@@ -46,9 +46,12 @@ load PLY -> spherical harmonics -> project and count -> prefix sum
 image size and any number of gaussians and cameras, up to GPU memory and 2^31
 gaussian-tile intersections.
 
-Current limit: pixels are shaded by ray/gaussian intersection rather than the
-usual 2D (EWA) projection, so images do not exactly match other 3DGS renderers.
-That is next on the roadmap.
+Shading is the standard one (EWA splatting): each gaussian is projected once to
+a 2D ellipse, and its opacity falls off with distance from the centre. It
+follows gsplat's conventions, so existing `.ply` files render the way they were
+trained. On the 6.1M-gaussian Mip-NeRF 360 bicycle scene, three 1237x822 views
+match gsplat 1.6.0 with a mean error of about 1e-6 and a maximum of 0.0042, on
+a 0 to 1 scale.
 
 ## Checks
 
@@ -56,19 +59,19 @@ Each program compares the GPU with an independent reference and exits non-zero
 on a mismatch. Run from `gsplat/`:
 
 ```bash
-pixi run forward      # rasterizer: closed form, scalar reference, real binning
+pixi run forward      # rasterizer: closed form, float64 reference, hard cases
 pixi run intersect    # binning and depth order: serial reference
 pixi run primitives   # prefix sum and radix sort: serial host versions
-pixi run sizes        # image size, camera count, 1.5M gaussians
+pixi run sizes        # image sizes: float64 reference; cameras; 1.5M gaussians
 pixi run sh           # spherical harmonics: closed-form basis
-pixi run render-ply   # PLY loader, and a float64 reference on 4,096 pixels
+pixi run render-ply   # PLY loader, and every pixel against a float64 reference
 pixi run mojo format gsplat_kernels tests
 ```
 
 ## Related projects
 
 - [gsplat](https://github.com/nerfstudio-project/gsplat): the CUDA + PyTorch
-  library this project will be checked against during development.
+  library this project is checked against during development.
 - [mojosplat](https://github.com/bertaveira/mojosplat): another Mojo
   implementation, with training.
 - [Brush](https://github.com/ArthurBrussee/brush): cross-platform training in

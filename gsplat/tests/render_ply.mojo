@@ -1,34 +1,22 @@
 """Render a 3DGS PLY through the full pipeline and check the result.
 
 Writes the procedural scene from `sample_scene.mojo` as a PLY, loads it back,
-runs projection -> binning -> depth sort -> rasterization on the GPU, writes a
-PPM, and verifies the loaded values and the image.
-
-A brute-force whole-image reference is not affordable here (300k gaussians x
-786k pixels on the host), so the check is a *sampled* one: a spread of pixels
-is recomputed on the host from the tile lists the GPU actually produced,
-using the independent scalar reference in `refmath.mojo`. That still exercises
-the real data end to end -- if binning, sorting, tile offsets or compositing
-were wrong for these gaussians, the sampled pixels would not agree.
+resolves its spherical harmonics, renders it on the GPU, writes a PPM, and
+checks the loaded values and every pixel of the image. The reference is the
+float64 renderer in `refmath.mojo`, which does its own projection, culling and
+sorting.
 """
 
-from std.math import ceildiv, exp, sqrt
+from std.math import exp, sqrt
 from std.sys import has_accelerator
 from max.gpu.host import DeviceContext
 from layout import Idx, TileTensor, row_major
 
 from device_scene import DeviceScene, upload
-from gsplat_kernels.config import (
-    CDIM,
-    DTYPE,
-    MAX_ALPHA,
-    MIN_ALPHA,
-    T_EPS,
-    TILE,
-)
+from gsplat_kernels.config import CDIM, DTYPE, MIN_ALPHA
 from gsplat_kernels.ply import PlyGaussians, load_ply
 from gsplat_kernels.spherical_harmonics import compute_colors_from_sh
-from refmath import _ref_rho2, _ref_rho2_f64
+from refmath import HostImage
 from sample_scene import (
     N_SAMPLE,
     SH_C0,
@@ -36,11 +24,10 @@ from sample_scene import (
     sample_rest,
     write_sample_ply,
 )
-from scene import intrinsics
+from scene import HostScene, intrinsics
 
 comptime IMG_W = 1024
 comptime IMG_H = 768
-comptime N_TILES_X = ceildiv(IMG_W, TILE)
 
 comptime PLY_PATH = "../sample_scene.ply"
 comptime OUT_PATH = "../render.ppm"
@@ -72,9 +59,6 @@ comptime VT = SIMD[DTYPE, 4](0.0, -0.86824093, 4.92403887, 0.0)
 comptime PLY_FOCAL: Float32 = 309.01933598 * Float32(IMG_H) / 256.0
 comptime PLY_CX: Float32 = Float32(IMG_W) * 0.5
 comptime PLY_CY: Float32 = Float32(IMG_H) * 0.5
-
-comptime N_SAMPLES = 4096  # pixels re-derived on the host
-comptime SAMPLE_TOL: Float32 = 1e-3
 
 
 def check_loaded(gs: PlyGaussians) raises:
@@ -147,16 +131,15 @@ def main() raises:
             view.append(VR[r * 3 + c])
         view.append(VT[r])
     view.extend([Float32(0.0), 0.0, 0.0, 1.0])
-    var scene = DeviceScene(
-        ctx,
-        gs.means,
-        gs.quats,
-        gs.scales,
-        gs.colors,
-        gs.opacities,
-        view,
-        intrinsics(PLY_FOCAL, PLY_CX, PLY_CY),
+    var ks = intrinsics(PLY_FOCAL, PLY_CX, PLY_CY)
+    var host = HostScene(
+        gs.means.copy(),
+        gs.quats.copy(),
+        gs.scales.copy(),
+        gs.colors.copy(),
+        gs.opacities.copy(),
     )
+    var scene = DeviceScene(ctx, host, view, ks)
 
     # Colour is view-dependent, so resolve the SH for this camera first; the
     # rasterizer then reads plain RGB and needs no knowledge of SH.
@@ -171,10 +154,7 @@ def main() raises:
     )
     var image = scene.render(ctx, IMG_W, IMG_H)
 
-    # The host reference below walks the same tile lists.
-    var bins = scene.bin(ctx, IMG_W, IMG_H)
-    ctx.synchronize()
-    print("  tile intersections:", bins.n_isects)
+    print("  tile intersections:", scene.bin(ctx, IMG_W, IMG_H).n_isects)
 
     # ---- write the image -------------------------------------------------
     var pixels = List[UInt8](capacity=IMG_W * IMG_H * 3)
@@ -210,226 +190,11 @@ def main() raises:
         max_alpha,
     )
 
-    # ---- sampled verification -------------------------------------------
-    # Recompute a spread of pixels on the host from the tile lists the GPU
-    # produced, using the independent scalar reference.
-    var cam_x = -(VR[0] * VT[0] + VR[3] * VT[1] + VR[6] * VT[2])
-    var cam_y = -(VR[1] * VT[0] + VR[4] * VT[1] + VR[7] * VT[2])
-    var cam_z = -(VR[2] * VT[0] + VR[5] * VT[1] + VR[8] * VT[2])
-
-    var worst: Float32 = 0.0
-    var worst_far: Float32 = 0.0
-    var worst_f32ref: Float32 = 0.0
-    var err_sum: Float64 = 0.0
-    var err_sum_f32: Float64 = 0.0
-    var worst_chain = 0
-    var longest = 0
-    var bad = 0
-    var bad_near = 0
-    var bad_far = 0
-    var n_near = 0
-    var checked = 0
-    var checked_lit = 0
-    var stride = (IMG_H * IMG_W) // N_SAMPLES
-
-    var tileoff_h = List[Int32]()
-    with bins.tile_offsets.map_to_host() as host:
-        for t in range(len(bins.tile_offsets)):
-            tileoff_h.append(host[t])
-    with bins.ids.map_to_host() as sid, scene.colors.map_to_host() as colors_view:
-        for si in range(N_SAMPLES):
-            var pix = si * stride
-            var y = pix // IMG_W
-            var x = pix % IMG_W
-            var t = (y // TILE) * N_TILES_X + (x // TILE)
-            var start = Int(tileoff_h[t])
-            var end = Int(tileoff_h[t + 1])
-
-            var u = (Float32(x) + 0.5 - PLY_CX) / PLY_FOCAL
-            var v = (Float32(y) + 0.5 - PLY_CY) / PLY_FOCAL
-            var dwx = VR[0] * u + VR[3] * v + VR[6]
-            var dwy = VR[1] * u + VR[4] * v + VR[7]
-            var dwz = VR[2] * u + VR[5] * v + VR[8]
-
-            var tr: Float32 = 1.0
-            var acc = SIMD[DTYPE, 4](0.0)
-            var tr64: Float64 = 1.0
-            var acc64 = SIMD[DType.float64, 4](0.0)
-            var chain = 0
-            var near_cut = False
-            for i in range(start, end):
-                var g = Int(sid[i])
-                var res = _ref_rho2(
-                    gs.means[g * 3],
-                    gs.means[g * 3 + 1],
-                    gs.means[g * 3 + 2],
-                    gs.quats[g * 4],
-                    gs.quats[g * 4 + 1],
-                    gs.quats[g * 4 + 2],
-                    gs.quats[g * 4 + 3],
-                    gs.scales[g * 3],
-                    gs.scales[g * 3 + 1],
-                    gs.scales[g * 3 + 2],
-                    cam_x,
-                    cam_y,
-                    cam_z,
-                    dwx,
-                    dwy,
-                    dwz,
-                )
-                if res[1] <= 0.0:
-                    continue
-                var a = min(
-                    MAX_ALPHA,
-                    gs.opacities[g] * exp(-0.5 * res[0]),
-                )
-                # how close is this gaussian to a decision boundary?
-                if abs(a - MIN_ALPHA) < 1e-5:
-                    near_cut = True
-                if a < MIN_ALPHA:
-                    continue
-                var nt = tr * (1.0 - a)
-                if abs(nt - T_EPS) < 1e-6:
-                    near_cut = True
-                if nt < T_EPS:
-                    break
-                chain += 1
-                comptime for kk in range(CDIM):
-                    acc[kk] += a * tr * colors_view[g * CDIM + kk]
-                tr = nt
-
-                # the same walk in float64
-                var r64 = _ref_rho2_f64(
-                    Float64(gs.means[g * 3]),
-                    Float64(gs.means[g * 3 + 1]),
-                    Float64(gs.means[g * 3 + 2]),
-                    Float64(gs.quats[g * 4]),
-                    Float64(gs.quats[g * 4 + 1]),
-                    Float64(gs.quats[g * 4 + 2]),
-                    Float64(gs.quats[g * 4 + 3]),
-                    Float64(gs.scales[g * 3]),
-                    Float64(gs.scales[g * 3 + 1]),
-                    Float64(gs.scales[g * 3 + 2]),
-                    Float64(cam_x),
-                    Float64(cam_y),
-                    Float64(cam_z),
-                    Float64(dwx),
-                    Float64(dwy),
-                    Float64(dwz),
-                )
-                var a64 = min(
-                    Float64(MAX_ALPHA),
-                    Float64(gs.opacities[g]) * exp(-0.5 * r64[0]),
-                )
-                if a64 >= Float64(MIN_ALPHA):
-                    var nt64 = tr64 * (1.0 - a64)
-                    if nt64 >= Float64(T_EPS):
-                        comptime for kk in range(CDIM):
-                            acc64[kk] += (
-                                a64 * tr64 * Float64(colors_view[g * CDIM + kk])
-                            )
-                        tr64 = nt64
-
-            checked += 1
-            if 1.0 - tr > MIN_ALPHA:
-                checked_lit += 1
-            # GPU vs the float64 truth, and the float32 host reference
-            # vs the same truth. The second is the noise floor: the
-            # GPU cannot be expected to beat it.
-            var perr: Float32 = 0.0
-            var ferr: Float32 = 0.0
-            comptime for kk in range(CDIM):
-                var truth = Float32(acc64[kk])
-                var d = abs(image.colors[pix * CDIM + kk] - truth)
-                if d > perr:
-                    perr = d
-                var df = abs(acc[kk] - truth)
-                if df > ferr:
-                    ferr = df
-            var truth_a = Float32(1.0 - tr64)
-            var da = abs(image.alphas[pix] - truth_a)
-            if da > perr:
-                perr = da
-            var daf = abs((1.0 - tr) - truth_a)
-            if daf > ferr:
-                ferr = daf
-            if ferr > worst_f32ref:
-                worst_f32ref = ferr
-            err_sum += Float64(perr)
-            err_sum_f32 += Float64(ferr)
-            if perr > worst:
-                worst = perr
-                worst_chain = chain
-            if chain > longest:
-                longest = chain
-            if perr > SAMPLE_TOL:
-                bad += 1
-                if near_cut:
-                    bad_near += 1
-                else:
-                    bad_far += 1
-                    if perr > worst_far:
-                        worst_far = perr
-            if near_cut:
-                n_near += 1
-
-    print(
-        "  sampled check:",
-        checked,
-        "px (",
-        checked_lit,
-        "with coverage ) | longest chain",
-        longest,
+    # ---- check every pixel -----------------------------------------------
+    with scene.colors.map_to_host() as resolved:
+        for i in range(n_gauss * CDIM):
+            host.colors[i] = resolved[i]
+    HostImage(host, view, ks, IMG_W, IMG_H, [0.0, 0.0, 0.0]).check(
+        "render vs float64 reference", image, 1e-4
     )
-    print(
-        "  max |GPU      - float64 truth|",
-        worst,
-        "  mean",
-        Float32(err_sum / Float64(checked)),
-    )
-    print(
-        "  max |host f32 - float64 truth|",
-        worst_f32ref,
-        "  mean",
-        Float32(err_sum_f32 / Float64(checked)),
-        "  <- float32 noise floor",
-    )
-    print(
-        "  (",
-        bad,
-        "px over",
-        SAMPLE_TOL,
-        "in absolute terms;",
-        bad_near,
-        "of those sit on a MIN_ALPHA/T_EPS boundary )",
-    )
-    print(
-        "  longest composite chain",
-        longest,
-        "| worst-case chain",
-        worst_chain,
-    )
-    # These gaussians are ~1e-3 across and ~5 units away, so the intersection
-    # ends in a near-total cancellation and a float32 evaluation of it is
-    # genuinely uncertain -- the float32 host reference misses the float64
-    # truth by as much as the GPU does. Demanding a fixed absolute tolerance
-    # would be demanding better-than-float32. The bar instead is that the GPU
-    # is no worse than an independent float32 evaluation of the same maths.
-    var floor = max(worst_f32ref, Float32(SAMPLE_TOL))
-    var ok = worst <= 1.5 * floor and lit > 0 and checked_lit > 0
-    if ok:
-        print(
-            (
-                "PASS: PLY render is within the float32 noise floor of the"
-                " independent reference on all"
-            ),
-            checked,
-            "sampled pixels",
-        )
-    else:
-        raise Error(
-            String("FAIL: GPU error ")
-            + String(worst)
-            + " exceeds 1.5x the float32 floor "
-            + String(floor)
-        )
+    print("PASS: the PLY loads correctly and renders as the reference does")

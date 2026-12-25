@@ -8,6 +8,7 @@ from gsplat_kernels.config import CDIM, DTYPE, IDTYPE, TILE
 from gsplat_kernels.intersect import TileBins, bin_gaussians
 from gsplat_kernels.rasterize import rasterize
 from gsplat_kernels.render import render
+from scene import HostScene
 
 comptime GUARD = 256  # values past each output that must stay untouched
 comptime UNWRITTEN: Float32 = -1.0  # no kernel produces a negative value
@@ -77,19 +78,21 @@ struct DeviceScene(Movable):
     def __init__(
         out self,
         ctx: DeviceContext,
-        means: List[Float32],
-        quats: List[Float32],
-        scales: List[Float32],
-        colors: List[Float32],  # [C, N, 3]
-        opacities: List[Float32],  # [C, N]
+        host: HostScene,
         viewmats: List[Float32],  # [C, 4, 4]
         ks: List[Float32],  # [C, 3, 3]
     ) raises:
-        self.n = len(means) // 3
+        """Every camera sees the same colours and opacities."""
+        self.n = len(host.opacities)
         self.n_cameras = len(viewmats) // 16
-        self.means = upload(ctx, means)
-        self.quats = upload(ctx, quats)
-        self.scales = upload(ctx, scales)
+        var colors: List[Float32] = []  # [C, N, 3]
+        var opacities: List[Float32] = []  # [C, N]
+        for _ in range(self.n_cameras):
+            colors.extend(host.colors.copy())
+            opacities.extend(host.opacities.copy())
+        self.means = upload(ctx, host.means)
+        self.quats = upload(ctx, host.quats)
+        self.scales = upload(ctx, host.scales)
         self.colors = upload(ctx, colors)
         self.opacities = upload(ctx, opacities)
         self.viewmats = upload(ctx, viewmats)
@@ -145,14 +148,15 @@ struct DeviceScene(Movable):
     def rasterize(
         self,
         ctx: DeviceContext,
-        width: Int,
-        height: Int,
+        bins: TileBins,
         backgrounds: List[Float32],  # [C, 3]
         masks: List[Int32],  # [C, TY, TX]
         tile_offsets: DeviceBuffer[IDTYPE],
         ids: DeviceBuffer[IDTYPE],
+        width: Int,
+        height: Int,
     ) raises -> Image:
-        """The rasterizer alone, on tile lists supplied by the caller."""
+        """The rasterizer alone: ellipses from `bins`, tile lists as given."""
         var c = self.n_cameras
         var colors, alphas = self._outputs(ctx, c * height * width)
         var last_ids = ctx.enqueue_create_buffer[IDTYPE](c * height * width)
@@ -160,13 +164,10 @@ struct DeviceScene(Movable):
         var mask_buf = upload(ctx, masks)
         rasterize(
             ctx,
-            TileTensor(self.means, row_major(self.n, Idx[3])),
-            TileTensor(self.quats, row_major(self.n, Idx[4])),
-            TileTensor(self.scales, row_major(self.n, Idx[3])),
+            TileTensor(bins.means2d, row_major(c, self.n, Idx[2])),
+            TileTensor(bins.ellipses, row_major(c, self.n, Idx[3])),
             TileTensor(self.colors, row_major(c, self.n, Idx[3])),
             TileTensor(self.opacities, row_major(c, self.n)),
-            TileTensor(self.viewmats, row_major(c, Idx[4], Idx[4])),
-            TileTensor(self.ks, row_major(c, Idx[3], Idx[3])),
             TileTensor(bg_buf, row_major(c, Idx[CDIM])),
             TileTensor(
                 mask_buf,

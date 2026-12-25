@@ -16,11 +16,11 @@ Everything users run is pure Mojo. Two rules apply to every milestone:
 
 - [x] Runtime image size, gaussian count and cameras
 - [x] Prefix sum without the 1,048,576-element ceiling
-- [ ] EWA projection and shading, so standard 3DGS files render as trained
+- [x] EWA projection and shading, so standard 3DGS files render as trained
 - [ ] Reuse scratch buffers between frames
 
 Done when a multi-million-gaussian scene matches gsplat's image within a stated
-tolerance.
+tolerance. Met: 6.1M gaussians, maximum error 0.0042 (see the README).
 
 ## 2. Gradients
 

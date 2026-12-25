@@ -1,15 +1,22 @@
-"""Tile-based 3D gaussian rasterization — the forward kernel.
+"""Tile-based gaussian rasterization — the forward kernel.
 
 One thread block per (camera, tile); the gaussians for a tile are streamed
 through shared memory in block-sized batches and alpha-composited
 front-to-back.
 
-Each gaussian is evaluated by ray/gaussian intersection rather than an EWA
-2D-splat projection: `iscl_rot` = S^-1 R^T maps world space into the frame
-where the gaussian is the unit sphere, the ray's closest approach to the
-origin in that frame gives rho^2, and the response is exp(-rho^2 / 2).
+Each gaussian arrives already projected to a 2D ellipse (EWA splatting): with
+d the offset from its centre and C its 2D covariance, its opacity at a pixel
+falls off as exp(-d^T C^-1 d / 2). That product is evaluated as a sum of two
+squares,
+
+    (dx - shear * dy)^2 / var_x_given_y + dy^2 / var_y
+
+with shear = cov_xy / var_y and var_x_given_y = det(C) / var_y. Expanding it
+into the entries of C^-1 instead would subtract numbers that nearly cancel for
+a long thin splat, which float32 cannot afford.
+
 Contributions are composited in `ids` order, so that list must be depth-sorted
-per tile -- which is what `intersect.mojo` produces.
+per tile. `intersect.mojo` produces both.
 """
 
 from std.math import ceildiv, exp
@@ -28,34 +35,22 @@ from gsplat_kernels.config import (
     MIN_ALPHA,
     T_EPS,
     TILE,
-    LayoutC33,
-    LayoutC44,
     LayoutCHW,
     LayoutCHW3,
     LayoutCN,
+    LayoutCN2,
     LayoutCN3,
     LayoutN,
     LayoutN3,
-    LayoutN4,
 )
-from gsplat_kernels.utils_t import (
-    Mat3,
-    load_pose,
-    matmul3x3,
-    quat_to_rotmat,
-    transpose,
-)
-from gsplat_kernels.vec import Vec3, Vec4
+from gsplat_kernels.vec import Vec3
 
 
 def rasterize_tile(
-    means: ImmTileTensor[DTYPE, LayoutN3, ImmUnsafeUntrackedOrigin],
-    quats: ImmTileTensor[DTYPE, LayoutN4, ImmUnsafeUntrackedOrigin],
-    scales: ImmTileTensor[DTYPE, LayoutN3, ImmUnsafeUntrackedOrigin],
+    means2d: ImmTileTensor[DTYPE, LayoutCN2, ImmUnsafeUntrackedOrigin],
+    ellipses: ImmTileTensor[DTYPE, LayoutCN3, ImmUnsafeUntrackedOrigin],
     colors: ImmTileTensor[DTYPE, LayoutCN3, ImmUnsafeUntrackedOrigin],
     opacities: ImmTileTensor[DTYPE, LayoutCN, ImmUnsafeUntrackedOrigin],
-    viewmats: ImmTileTensor[DTYPE, LayoutC44, ImmUnsafeUntrackedOrigin],
-    ks: ImmTileTensor[DTYPE, LayoutC33, ImmUnsafeUntrackedOrigin],
     backgrounds: ImmTileTensor[DTYPE, LayoutN3, ImmUnsafeUntrackedOrigin],
     masks: ImmTileTensor[IDTYPE, LayoutCHW, ImmUnsafeUntrackedOrigin],
     tile_offsets: ImmTileTensor[IDTYPE, LayoutN, ImmUnsafeUntrackedOrigin],
@@ -64,12 +59,10 @@ def rasterize_tile(
     render_alphas: MutTileTensor[DTYPE, LayoutCHW, MutUnsafeUntrackedOrigin],
     last_ids: MutTileTensor[IDTYPE, LayoutCHW, MutUnsafeUntrackedOrigin],
 ):
-    comptime assert means.flat_rank == 2
-    comptime assert quats.flat_rank == 2
-    comptime assert scales.flat_rank == 2
+    comptime assert means2d.flat_rank == 3
+    comptime assert ellipses.flat_rank == 3
     comptime assert colors.flat_rank == 3
     comptime assert opacities.flat_rank == 2
-    comptime assert ks.flat_rank == 3
     comptime assert backgrounds.flat_rank == 2
     comptime assert masks.flat_rank == 3
     comptime assert tile_offsets.flat_rank == 1
@@ -98,18 +91,6 @@ def rasterize_tile(
             last_ids[cid, i, j] = 0
         return
 
-    # Pixel ray, camera space. Not normalized: both the closest-approach
-    # parameter and rho^2 below are invariant to the length of the direction.
-    var ray_d_cam = Vec3(
-        (Float32(j) + 0.5 - ks[cid, 0, 2]) / ks[cid, 0, 0],
-        (Float32(i) + 0.5 - ks[cid, 1, 2]) / ks[cid, 1, 1],
-        1.0,
-    )
-    # Lift the ray into world space, since the gaussians are world-space.
-    var pose = load_pose(viewmats, cid)
-    var rayo = pose.camera_center()
-    var rayd = transpose(pose.rotation) * ray_d_cam
-
     # Range of this tile's gaussians inside ids.
     var tile = (cid * Int(masks.dim[1]()) + tile_row) * Int(
         masks.dim[2]()
@@ -120,16 +101,19 @@ def rasterize_tile(
     var id_batch = stack_allocation[IDTYPE, address_space=AddressSpace.shared](
         row_major[BLOCK_SIZE]()
     )
-    var xyz_opacity_batch = stack_allocation[
+    # Each gaussian as (centre x, centre y, opacity) and its ellipse.
+    var center_batch = stack_allocation[
         DTYPE, address_space=AddressSpace.shared
-    ](row_major[BLOCK_SIZE, 4]())
-    var iscl_rot_batch = stack_allocation[
+    ](row_major[BLOCK_SIZE, 3]())
+    var ellipse_batch = stack_allocation[
         DTYPE, address_space=AddressSpace.shared
-    ](row_major[BLOCK_SIZE, 3, 3]())
+    ](row_major[BLOCK_SIZE, 3]())
     comptime assert id_batch.flat_rank == 1
-    comptime assert xyz_opacity_batch.flat_rank == 2
-    comptime assert iscl_rot_batch.flat_rank == 3
+    comptime assert center_batch.flat_rank == 2
+    comptime assert ellipse_batch.flat_rank == 2
 
+    var px = Float32(j) + 0.5
+    var py = Float32(i) + 0.5
     var done = not inside
     var transmittance: Float32 = 1.0
     var cur_idx: Int32 = 0
@@ -145,66 +129,39 @@ def rasterize_tile(
         if idx < range_end:
             var g = Int(ids[idx])
             id_batch[tr] = Int32(g)
+            center_batch[tr, 0] = means2d[cid, g, 0]
+            center_batch[tr, 1] = means2d[cid, g, 1]
+            center_batch[tr, 2] = opacities[cid, g]
             comptime for k in range(3):
-                xyz_opacity_batch[tr, k] = means[g, k]
-            xyz_opacity_batch[tr, 3] = opacities[cid, g]
-
-            var rotation = quat_to_rotmat(
-                Vec4(quats[g, 0], quats[g, 1], quats[g, 2], quats[g, 3])
-            )
-            var inv_scale = Mat3.diagonal(
-                1.0 / scales[g, 0], 1.0 / scales[g, 1], 1.0 / scales[g, 2]
-            )
-            var iscl_rot = matmul3x3(inv_scale, transpose(rotation))
-            comptime for r in range(3):
-                comptime for c in range(3):
-                    iscl_rot_batch[tr, r, c] = iscl_rot[r, c]
+                ellipse_batch[tr, k] = ellipses[cid, g, k]
 
         barrier()
 
         var batch_size = min(BLOCK_SIZE, range_end - batch_start)
         var t = 0
         while t < batch_size and not done:
-            var opacity: Float32 = xyz_opacity_batch[t, 3]
-            var mean = Vec3(
-                xyz_opacity_batch[t, 0],
-                xyz_opacity_batch[t, 1],
-                xyz_opacity_batch[t, 2],
+            var dx = center_batch[t, 0] - px
+            var dy = center_batch[t, 1] - py
+            var opacity: Float32 = center_batch[t, 2]
+            var across = dx - ellipse_batch[t, 0] * dy
+            var dist2 = (
+                ellipse_batch[t, 1] * across * across
+                + ellipse_batch[t, 2] * dy * dy
             )
-            var cur_iscl_rot = Mat3()
-            comptime for r in range(3):
-                comptime for c in range(3):
-                    cur_iscl_rot[r, c] = iscl_rot_batch[t, r, c]
-
-            # Ray/gaussian intersection. cur_iscl_rot is S^-1 R^T, which
-            # maps a world offset into the gaussian's canonical frame where
-            # the gaussian is the unit sphere. In that frame the response
-            # along the ray is a 1D gaussian, maximal at the ray's closest
-            # approach to the origin.
-            var og = cur_iscl_rot * (rayo - mean)
-            var dg = cur_iscl_rot * rayd
-            var dd = dg.dot(dg)
-            if dd > 1e-20:
-                var t_star = -og.dot(dg) / dd
-                if t_star > 0.0:  # ignore gaussians behind the camera
-                    var closest = og + dg * t_star
-                    var rho2 = closest.dot(closest)
-                    var alpha = min(MAX_ALPHA, opacity * exp(-0.5 * rho2))
-                    if alpha >= MIN_ALPHA:
-                        var next_t = transmittance * (1.0 - alpha)
-                        if next_t < T_EPS:
-                            # Pixel is saturated; this gaussian is excluded.
-                            done = True
-                        else:
-                            var g = Int(id_batch[t])
-                            var color = Vec3(
-                                colors[cid, g, 0],
-                                colors[cid, g, 1],
-                                colors[cid, g, 2],
-                            )
-                            pix_out += color * (alpha * transmittance)
-                            transmittance = next_t
-                            cur_idx = Int32(batch_start + t)
+            var alpha = min(MAX_ALPHA, opacity * exp(-0.5 * dist2))
+            if alpha >= MIN_ALPHA:
+                var next_t = transmittance * (1.0 - alpha)
+                if next_t <= T_EPS:
+                    # Pixel is saturated; this gaussian is excluded.
+                    done = True
+                else:
+                    var g = Int(id_batch[t])
+                    var color = Vec3(
+                        colors[cid, g, 0], colors[cid, g, 1], colors[cid, g, 2]
+                    )
+                    pix_out += color * (alpha * transmittance)
+                    transmittance = next_t
+                    cur_idx = Int32(batch_start + t)
             t += 1
 
     if inside:
@@ -218,13 +175,10 @@ def rasterize_tile(
 
 def rasterize(
     ctx: DeviceContext,
-    means: ImmTileTensor[DTYPE, LayoutN3, _],
-    quats: ImmTileTensor[DTYPE, LayoutN4, _],
-    scales: ImmTileTensor[DTYPE, LayoutN3, _],
+    means2d: ImmTileTensor[DTYPE, LayoutCN2, _],
+    ellipses: ImmTileTensor[DTYPE, LayoutCN3, _],
     colors: ImmTileTensor[DTYPE, LayoutCN3, _],
     opacities: ImmTileTensor[DTYPE, LayoutCN, _],
-    viewmats: ImmTileTensor[DTYPE, LayoutC44, _],
-    ks: ImmTileTensor[DTYPE, LayoutC33, _],
     backgrounds: ImmTileTensor[DTYPE, LayoutN3, _],
     masks: ImmTileTensor[IDTYPE, LayoutCHW, _],
     tile_offsets: ImmTileTensor[IDTYPE, LayoutN, _],
@@ -250,13 +204,10 @@ def rasterize(
     ):
         raise Error("rasterize: tile grid does not match the image size")
     ctx.enqueue_function[rasterize_tile](
-        means,
-        quats,
-        scales,
+        means2d,
+        ellipses,
         colors,
         opacities,
-        viewmats,
-        ks,
         backgrounds,
         masks,
         tile_offsets,

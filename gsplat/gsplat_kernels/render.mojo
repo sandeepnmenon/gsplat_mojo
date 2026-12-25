@@ -78,13 +78,10 @@ def render(
     masks.enqueue_fill(1)
     rasterize(
         ctx,
-        means,
-        quats,
-        scales,
+        TileTensor(bins.means2d, row_major(n_cameras, n, Idx[2])),
+        TileTensor(bins.ellipses, row_major(n_cameras, n, Idx[3])),
         colors,
         opacities,
-        viewmats,
-        ks,
         TileTensor(backgrounds, row_major(n_cameras, Idx[CDIM])),
         TileTensor(masks, row_major(n_cameras, bins.n_tiles_y, bins.n_tiles_x)),
         TileTensor(bins.tile_offsets, row_major(n_tiles + 1)),

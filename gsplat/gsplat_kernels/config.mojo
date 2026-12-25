@@ -20,9 +20,11 @@ comptime BLOCK_SIZE = TILE * TILE  # one thread per pixel in a tile
 # Threads per block for the per-gaussian and per-intersection kernels.
 comptime TPB = 256
 
-# Alpha-compositing cutoffs, matching gsplat.
+# Projection and compositing constants shared by the reference 3DGS renderer and
+# gsplat. Trained scenes depend on them.
+comptime SPLAT_BLUR: Float32 = 0.3  # px^2 added to each projected variance
 comptime MIN_ALPHA: Float32 = 1.0 / 255.0  # cannot tint a u8 pixel below this
-comptime MAX_ALPHA: Float32 = 0.999  # keep some light through a solid gaussian
+comptime MAX_ALPHA: Float32 = 0.99  # keep some light through a solid gaussian
 comptime T_EPS: Float32 = 1e-4  # transmittance at which a pixel is saturated
 
 # Near plane: gaussians closer than this are culled.
@@ -38,6 +40,7 @@ comptime LayoutN3 = type_of(row_major(1, Idx[3]))
 comptime LayoutN4 = type_of(row_major(1, Idx[4]))
 comptime LayoutNK3 = type_of(row_major(1, 1, Idx[3]))
 comptime LayoutCN = type_of(row_major(1, 1))
+comptime LayoutCN2 = type_of(row_major(1, 1, Idx[2]))
 comptime LayoutCN3 = type_of(row_major(1, 1, Idx[3]))
 comptime LayoutCN4 = type_of(row_major(1, 1, Idx[4]))
 comptime LayoutC33 = type_of(row_major(1, Idx[3], Idx[3]))
