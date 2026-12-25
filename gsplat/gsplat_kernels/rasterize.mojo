@@ -16,8 +16,6 @@ The self-checking render that exercises this lives in `tests/forward_test.mojo`.
 
 from std.math import ceildiv, exp, sqrt
 from std.gpu import block_dim, block_idx, thread_idx
-from std.sys import has_accelerator
-from max.gpu.host import DeviceContext
 from max.gpu.memory import AddressSpace
 from max.gpu.sync import barrier
 from layout import TileTensor, row_major, stack_allocation
@@ -26,50 +24,22 @@ from gsplat_kernels.config import (
     BLOCK_SIZE,
     C,
     CDIM,
-    CX,
-    CY,
     DTYPE,
-    FOCAL,
     IDTYPE,
-    IMG_H,
-    IMG_W,
-    KDTYPE,
     MAX_ALPHA,
-    MAX_ISECTS,
     MIN_ALPHA,
-    N_MAX,
-    N_TEST,
-    N_TILES,
-    RADIX,
-    RADIX_EPB,
-    RADIX_PASSES,
-    N_TILES_X,
-    N_TILES_Y,
-    SCAN_BLOCK,
-    SCAN_NUM_BLOCKS,
-    SCAN_WIDTH,
     T_EPS,
-    TILE,
-    layout_blocksums,
     layout_cdim,
     layout_cn,
-    layout_cn_flat,
-    layout_cn4,
     layout_cn_cdim,
-    layout_cn_f,
-    layout_cn_i,
-    layout_c2,
-    layout_c6,
     layout_intrinsics,
     layout_isects,
     layout_last_ids,
     layout_n3,
     layout_n4,
-    layout_one,
     layout_render_alphas,
     layout_render_colors,
     layout_tiles,
-    layout_tiles_flat,
     layout_viewmats,
 )
 from gsplat_kernels.utils_t import Mat3, matmul3x3, quat_to_rotmat, transpose
@@ -101,37 +71,10 @@ def extract_se3(
     return SE3(rotation=rotation, translation=translation)
 
 
-@fieldwise_init
-struct RollingShutterParameters(Copyable, ImplicitlyCopyable, Movable):
-    """Start/end camera pose for a rolling-shutter interval.
-
-    When there is no end pose the interval collapses to the start pose (the
-    original had this test inverted, so it read the uninitialized end pose).
-    """
-
-    var t_start: Vec3
-    var q_start: Vec4
-    var t_end: Vec3
-    var q_end: Vec4
-
-    def __init__(out self, start: SE3, end: SE3, has_end: Bool):
-        from gsplat_kernels.utils_t import rotation_matrix_to_quaternion
-
-        self.t_start = start.translation
-        self.q_start = rotation_matrix_to_quaternion(start.rotation)
-        if has_end:
-            self.t_end = end.translation
-            self.q_end = rotation_matrix_to_quaternion(end.rotation)
-        else:
-            self.t_end = self.t_start
-            self.q_end = self.q_start
-
-
 def rasterize_to_pixels_from_world_3dgs_fwd(
     n_cameras: Int32,
     n_gaussians: Int32,
     n_isects: Int32,
-    packed: Int32,
     means: TileTensor[DTYPE, type_of(layout_n3), MutAnyOrigin],  # [N, 3]
     quats: TileTensor[DTYPE, type_of(layout_n4), MutAnyOrigin],  # [N, 4]
     scales: TileTensor[DTYPE, type_of(layout_n3), MutAnyOrigin],  # [N, 3]
@@ -154,15 +97,9 @@ def rasterize_to_pixels_from_world_3dgs_fwd(
     tile_height: Int32,  # tiles down, not pixels
     # camera model
     viewmats0: TileTensor[DTYPE, type_of(layout_viewmats), MutAnyOrigin],
-    viewmats1: TileTensor[DTYPE, type_of(layout_viewmats), MutAnyOrigin],
     Ks: TileTensor[
         DTYPE, type_of(layout_intrinsics), MutAnyOrigin
     ],  # [C, 3, 3]
-    camera_model_type: Int32,
-    rs_type: Int32,
-    radial_coeffs: TileTensor[DTYPE, type_of(layout_c6), MutAnyOrigin],
-    tangential_coeffs: TileTensor[DTYPE, type_of(layout_c2), MutAnyOrigin],
-    thin_prims_coeffs: TileTensor[DTYPE, type_of(layout_c2), MutAnyOrigin],
     # intersections
     tile_offsets: TileTensor[IDTYPE, type_of(layout_tiles), MutAnyOrigin],
     flatten_ids: TileTensor[IDTYPE, type_of(layout_isects), MutAnyOrigin],

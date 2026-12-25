@@ -1,7 +1,5 @@
-"""GPU kernels for 3D gaussian splatting.
+"""3D gaussian splatting on the GPU.
 
-Packaged so the modules can be precompiled into a `.mojoc` and loaded as a
-MAX custom extension; MAX needs a real package, not a directory of scripts.
-Executables with a `main()` live in `tests/` instead, since a package cannot
+Executables with a `main()` live in `tests/`, since a Mojo package cannot
 contain one.
 """
