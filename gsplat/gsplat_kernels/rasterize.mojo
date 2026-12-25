@@ -15,10 +15,10 @@ The self-checking render that exercises this lives in `tests/forward_test.mojo`.
 """
 
 from std.math import ceildiv, exp, sqrt
-from std.gpu import block_dim, block_idx, thread_idx
+from max.gpu import block_dim, block_idx, thread_idx
 from max.gpu.memory import AddressSpace
 from max.gpu.sync import barrier
-from layout import TileTensor, row_major, stack_allocation
+from layout import MutTileTensor, row_major, stack_allocation
 
 from gsplat_kernels.config import (
     BLOCK_SIZE,
@@ -53,7 +53,9 @@ struct SE3(Copyable, ImplicitlyCopyable, Movable):
 
 
 def extract_se3(
-    viewmats: TileTensor[DTYPE, type_of(layout_viewmats), MutAnyOrigin],
+    viewmats: MutTileTensor[
+        DTYPE, type_of(layout_viewmats), MutUnsafeUntrackedOrigin
+    ],
     cid: Int,
 ) -> SE3:
     """Pull the rotation block and translation column out of a [4, 4] view matrix.
@@ -75,18 +77,26 @@ def rasterize_to_pixels_from_world_3dgs_fwd(
     n_cameras: Int32,
     n_gaussians: Int32,
     n_isects: Int32,
-    means: TileTensor[DTYPE, type_of(layout_n3), MutAnyOrigin],  # [N, 3]
-    quats: TileTensor[DTYPE, type_of(layout_n4), MutAnyOrigin],  # [N, 4]
-    scales: TileTensor[DTYPE, type_of(layout_n3), MutAnyOrigin],  # [N, 3]
-    colors: TileTensor[
-        DTYPE, type_of(layout_cn_cdim), MutAnyOrigin
+    means: MutTileTensor[
+        DTYPE, type_of(layout_n3), MutUnsafeUntrackedOrigin
+    ],  # [N, 3]
+    quats: MutTileTensor[
+        DTYPE, type_of(layout_n4), MutUnsafeUntrackedOrigin
+    ],  # [N, 4]
+    scales: MutTileTensor[
+        DTYPE, type_of(layout_n3), MutUnsafeUntrackedOrigin
+    ],  # [N, 3]
+    colors: MutTileTensor[
+        DTYPE, type_of(layout_cn_cdim), MutUnsafeUntrackedOrigin
     ],  # [C, N, CDIM]
-    opacities: TileTensor[DTYPE, type_of(layout_cn), MutAnyOrigin],  # [C, N]
-    backgrounds: TileTensor[
-        DTYPE, type_of(layout_cdim), MutAnyOrigin
+    opacities: MutTileTensor[
+        DTYPE, type_of(layout_cn), MutUnsafeUntrackedOrigin
+    ],  # [C, N]
+    backgrounds: MutTileTensor[
+        DTYPE, type_of(layout_cdim), MutUnsafeUntrackedOrigin
     ],  # [C, CDIM]
-    masks: TileTensor[
-        IDTYPE, type_of(layout_tiles), MutAnyOrigin
+    masks: MutTileTensor[
+        IDTYPE, type_of(layout_tiles), MutUnsafeUntrackedOrigin
     ],  # [C, TY, TX]
     has_backgrounds: Int32,  # Bool is not DevicePassable
     has_masks: Int32,
@@ -96,20 +106,28 @@ def rasterize_to_pixels_from_world_3dgs_fwd(
     tile_width: Int32,  # tiles across, not pixels
     tile_height: Int32,  # tiles down, not pixels
     # camera model
-    viewmats0: TileTensor[DTYPE, type_of(layout_viewmats), MutAnyOrigin],
-    Ks: TileTensor[
-        DTYPE, type_of(layout_intrinsics), MutAnyOrigin
+    viewmats0: MutTileTensor[
+        DTYPE, type_of(layout_viewmats), MutUnsafeUntrackedOrigin
+    ],
+    Ks: MutTileTensor[
+        DTYPE, type_of(layout_intrinsics), MutUnsafeUntrackedOrigin
     ],  # [C, 3, 3]
     # intersections
-    tile_offsets: TileTensor[IDTYPE, type_of(layout_tiles), MutAnyOrigin],
-    flatten_ids: TileTensor[IDTYPE, type_of(layout_isects), MutAnyOrigin],
-    render_colors: TileTensor[
-        DTYPE, type_of(layout_render_colors), MutAnyOrigin
+    tile_offsets: MutTileTensor[
+        IDTYPE, type_of(layout_tiles), MutUnsafeUntrackedOrigin
     ],
-    render_alphas: TileTensor[
-        DTYPE, type_of(layout_render_alphas), MutAnyOrigin
+    flatten_ids: MutTileTensor[
+        IDTYPE, type_of(layout_isects), MutUnsafeUntrackedOrigin
     ],
-    last_ids: TileTensor[IDTYPE, type_of(layout_last_ids), MutAnyOrigin],
+    render_colors: MutTileTensor[
+        DTYPE, type_of(layout_render_colors), MutUnsafeUntrackedOrigin
+    ],
+    render_alphas: MutTileTensor[
+        DTYPE, type_of(layout_render_alphas), MutUnsafeUntrackedOrigin
+    ],
+    last_ids: MutTileTensor[
+        IDTYPE, type_of(layout_last_ids), MutUnsafeUntrackedOrigin
+    ],
 ):
     comptime assert CDIM <= 4, "pixel accumulator is a 4-lane SIMD"
     comptime assert means.flat_rank == 2
@@ -138,13 +156,13 @@ def rasterize_to_pixels_from_world_3dgs_fwd(
     var use_bg = has_backgrounds != 0
     var use_masks = has_masks != 0
 
-    var cid = Int(block_idx.z)
-    var tile_row = Int(block_idx.y)
-    var tile_col = Int(block_idx.x)
+    var cid = block_idx.z
+    var tile_row = block_idx.y
+    var tile_col = block_idx.x
     var tile_id = tile_row * twidth + tile_col
 
-    var i = tile_row * tsize + Int(thread_idx.y)
-    var j = tile_col * tsize + Int(thread_idx.x)
+    var i = tile_row * tsize + thread_idx.y
+    var j = tile_col * tsize + thread_idx.x
 
     var px = Float32(j) + 0.5
     var py = Float32(i) + 0.5
@@ -209,21 +227,21 @@ def rasterize_to_pixels_from_world_3dgs_fwd(
 
     var num_batches = ceildiv(range_end - range_start, BLOCK_SIZE)
 
-    var id_batch = stack_allocation[IDTYPE, address_space=AddressSpace.SHARED](
+    var id_batch = stack_allocation[IDTYPE, address_space=AddressSpace.shared](
         row_major[BLOCK_SIZE]()
     )
     var xyz_opacity_batch = stack_allocation[
-        DTYPE, address_space=AddressSpace.SHARED
+        DTYPE, address_space=AddressSpace.shared
     ](row_major[BLOCK_SIZE, 4]())
     var iscl_rot_batch = stack_allocation[
-        DTYPE, address_space=AddressSpace.SHARED
+        DTYPE, address_space=AddressSpace.shared
     ](row_major[BLOCK_SIZE, 3, 3]())
 
     var transmittance: Float32 = 1.0
     var cur_idx: Int32 = 0
     var pix_out = SIMD[DTYPE, 4](0.0)
 
-    var tr = Int(thread_idx.x + thread_idx.y * block_dim.x)
+    var tr = thread_idx.x + thread_idx.y * block_dim.x
 
     for b in range(num_batches):
         # Every thread of the block runs the same number of iterations, so the

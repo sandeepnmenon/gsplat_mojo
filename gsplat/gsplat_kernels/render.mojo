@@ -7,7 +7,7 @@ sort.
 
 from std.math import ceildiv
 from max.gpu.host import DeviceContext
-from layout import TileTensor
+from layout import MutTileTensor, TileTensor
 
 from gsplat_kernels.config import (
     C,
@@ -63,19 +63,15 @@ from gsplat_kernels.intersect import (
 def render(
     ctx: DeviceContext,
     n_gauss: Int,
-    means: TileTensor[DTYPE, type_of(layout_n3), MutAnyOrigin],
-    quats: TileTensor[DTYPE, type_of(layout_n4), MutAnyOrigin],
-    scales: TileTensor[DTYPE, type_of(layout_n3), MutAnyOrigin],
-    colors: TileTensor[DTYPE, type_of(layout_cn_cdim), MutAnyOrigin],
-    opacities: TileTensor[DTYPE, type_of(layout_cn), MutAnyOrigin],
-    viewmats: TileTensor[DTYPE, type_of(layout_viewmats), MutAnyOrigin],
-    ks: TileTensor[DTYPE, type_of(layout_intrinsics), MutAnyOrigin],
-    render_colors: TileTensor[
-        DTYPE, type_of(layout_render_colors), MutAnyOrigin
-    ],
-    render_alphas: TileTensor[
-        DTYPE, type_of(layout_render_alphas), MutAnyOrigin
-    ],
+    means: MutTileTensor[DTYPE, type_of(layout_n3), _],
+    quats: MutTileTensor[DTYPE, type_of(layout_n4), _],
+    scales: MutTileTensor[DTYPE, type_of(layout_n3), _],
+    colors: MutTileTensor[DTYPE, type_of(layout_cn_cdim), _],
+    opacities: MutTileTensor[DTYPE, type_of(layout_cn), _],
+    viewmats: MutTileTensor[DTYPE, type_of(layout_viewmats), _],
+    ks: MutTileTensor[DTYPE, type_of(layout_intrinsics), _],
+    render_colors: MutTileTensor[DTYPE, type_of(layout_render_colors), _],
+    render_alphas: MutTileTensor[DTYPE, type_of(layout_render_alphas), _],
 ) raises:
     """Render `n_gauss` gaussians over black into the caller's buffers.
 
@@ -184,8 +180,6 @@ def render(
 
     var keys = TileTensor(keys_buf, layout_isects)
     var vals = TileTensor(vals_buf, layout_isects)
-    var keys_alt = TileTensor(keys_alt_buf, layout_isects)
-    var vals_alt = TileTensor(vals_alt_buf, layout_isects)
     var hist = TileTensor(hist_buf, layout_cn_flat)
     var hist_off = TileTensor(histoff_buf, layout_cn_flat)
     var scratch = TileTensor(scratch_buf, layout_one)
@@ -207,10 +201,6 @@ def render(
         )
         radix_sort_pairs(
             ctx,
-            keys,
-            vals,
-            keys_alt,
-            vals_alt,
             hist,
             hist_off,
             block_sums,

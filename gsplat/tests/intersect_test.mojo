@@ -326,8 +326,6 @@ def main() raises:
 
     var keys = TileTensor(keys_buf, layout_isects)
     var vals = TileTensor(vals_buf, layout_isects)
-    var keys_alt = TileTensor(keys_alt_buf, layout_isects)
-    var vals_alt = TileTensor(vals_alt_buf, layout_isects)
     var keys_bit = TileTensor(keys_bit_buf, layout_isects)
     var vals_bit = TileTensor(vals_bit_buf, layout_isects)
     var hist = TileTensor(hist_buf, layout_cn_flat)
@@ -353,10 +351,6 @@ def main() raises:
 
     radix_sort_pairs(
         ctx,
-        keys,
-        vals,
-        keys_alt,
-        vals_alt,
         hist,
         hist_off,
         block_sums,

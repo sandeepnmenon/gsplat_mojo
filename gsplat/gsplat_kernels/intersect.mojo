@@ -28,12 +28,12 @@ uses the exact ray/gaussian intersection in `gsplat_forward.mojo`, so the
 bound only has to be conservative, never exact.
 """
 
-from std.gpu import block_dim, block_idx, global_idx, thread_idx
+from max.gpu import block_dim, block_idx, global_idx, thread_idx
 from std.math import ceildiv, log, sqrt
 from max.gpu.host import DeviceBuffer, DeviceContext
 from max.gpu.memory import AddressSpace
 from max.gpu.sync import barrier
-from layout import TileTensor, row_major, stack_allocation
+from layout import MutTileTensor, TileTensor, row_major, stack_allocation
 
 from gsplat_kernels.config import (
     DTYPE,
@@ -91,15 +91,27 @@ def _cutoff_sigma(opacity: Float32) -> Float32:
 
 
 def project_and_count(
-    means: TileTensor[DTYPE, type_of(layout_n3), MutAnyOrigin],
-    scales: TileTensor[DTYPE, type_of(layout_n3), MutAnyOrigin],
-    quats: TileTensor[DTYPE, type_of(layout_n4), MutAnyOrigin],
-    opacities: TileTensor[DTYPE, type_of(layout_cn), MutAnyOrigin],
-    viewmats: TileTensor[DTYPE, type_of(layout_viewmats), MutAnyOrigin],
-    Ks: TileTensor[DTYPE, type_of(layout_intrinsics), MutAnyOrigin],
-    counts: TileTensor[IDTYPE, type_of(layout_cn_i), MutAnyOrigin],
-    bboxes: TileTensor[IDTYPE, type_of(layout_cn4), MutAnyOrigin],
-    depths: TileTensor[DTYPE, type_of(layout_cn_f), MutAnyOrigin],
+    means: MutTileTensor[DTYPE, type_of(layout_n3), MutUnsafeUntrackedOrigin],
+    scales: MutTileTensor[DTYPE, type_of(layout_n3), MutUnsafeUntrackedOrigin],
+    quats: MutTileTensor[DTYPE, type_of(layout_n4), MutUnsafeUntrackedOrigin],
+    opacities: MutTileTensor[
+        DTYPE, type_of(layout_cn), MutUnsafeUntrackedOrigin
+    ],
+    viewmats: MutTileTensor[
+        DTYPE, type_of(layout_viewmats), MutUnsafeUntrackedOrigin
+    ],
+    Ks: MutTileTensor[
+        DTYPE, type_of(layout_intrinsics), MutUnsafeUntrackedOrigin
+    ],
+    counts: MutTileTensor[
+        IDTYPE, type_of(layout_cn_i), MutUnsafeUntrackedOrigin
+    ],
+    bboxes: MutTileTensor[
+        IDTYPE, type_of(layout_cn4), MutUnsafeUntrackedOrigin
+    ],
+    depths: MutTileTensor[
+        DTYPE, type_of(layout_cn_f), MutUnsafeUntrackedOrigin
+    ],
     n_gaussians: Int32,
     n_tiles_x: Int32,
     n_tiles_y: Int32,
@@ -110,8 +122,8 @@ def project_and_count(
     comptime assert counts.flat_rank == 2
     comptime assert Ks.flat_rank == 3
 
-    var g = Int(global_idx.x)
-    var cid = Int(block_idx.y)
+    var g = global_idx.x
+    var cid = block_idx.y
     if g >= Int(n_gaussians):
         return
 
@@ -227,9 +239,15 @@ def project_and_count(
 
 
 def scan_block(
-    counts: TileTensor[IDTYPE, type_of(layout_cn_flat), MutAnyOrigin],
-    offsets: TileTensor[IDTYPE, type_of(layout_cn_flat), MutAnyOrigin],
-    block_sums: TileTensor[IDTYPE, type_of(layout_blocksums), MutAnyOrigin],
+    counts: MutTileTensor[
+        IDTYPE, type_of(layout_cn_flat), MutUnsafeUntrackedOrigin
+    ],
+    offsets: MutTileTensor[
+        IDTYPE, type_of(layout_cn_flat), MutUnsafeUntrackedOrigin
+    ],
+    block_sums: MutTileTensor[
+        IDTYPE, type_of(layout_blocksums), MutUnsafeUntrackedOrigin
+    ],
     n_items: Int32,
 ):
     """Level 1 of the scan: exclusive prefix sum within each block.
@@ -239,11 +257,11 @@ def scan_block(
     the full capacity.
     """
     comptime assert counts.flat_rank == 1
-    var tid = Int(thread_idx.x)
-    var gid = Int(block_idx.x) * SCAN_BLOCK + tid
+    var tid = thread_idx.x
+    var gid = block_idx.x * SCAN_BLOCK + tid
     var n = Int(n_items)
 
-    var sh = stack_allocation[IDTYPE, address_space=AddressSpace.SHARED](
+    var sh = stack_allocation[IDTYPE, address_space=AddressSpace.shared](
         row_major[SCAN_BLOCK]()
     )
     var mine: Int32 = 0
@@ -264,12 +282,14 @@ def scan_block(
     if gid < n:
         offsets[gid] = rebind[Scalar[IDTYPE]](sh[tid]) - mine
     if tid == SCAN_BLOCK - 1:
-        block_sums[Int(block_idx.x)] = rebind[Scalar[IDTYPE]](sh[tid])
+        block_sums[block_idx.x] = rebind[Scalar[IDTYPE]](sh[tid])
 
 
 def scan_block_sums(
-    block_sums: TileTensor[IDTYPE, type_of(layout_blocksums), MutAnyOrigin],
-    total: TileTensor[IDTYPE, type_of(layout_one), MutAnyOrigin],
+    block_sums: MutTileTensor[
+        IDTYPE, type_of(layout_blocksums), MutUnsafeUntrackedOrigin
+    ],
+    total: MutTileTensor[IDTYPE, type_of(layout_one), MutUnsafeUntrackedOrigin],
     n_blocks: Int32,
 ):
     """Level 2: scan the per-block totals in a single block, in place.
@@ -277,10 +297,10 @@ def scan_block_sums(
     This is what bounds the whole scan at SCAN_BLOCK * SCAN_WIDTH elements --
     beyond that this level would itself need to be multi-block.
     """
-    var tid = Int(thread_idx.x)
+    var tid = thread_idx.x
     var nb = Int(n_blocks)
 
-    var sh = stack_allocation[IDTYPE, address_space=AddressSpace.SHARED](
+    var sh = stack_allocation[IDTYPE, address_space=AddressSpace.shared](
         row_major[SCAN_WIDTH]()
     )
     var mine: Int32 = 0
@@ -306,12 +326,16 @@ def scan_block_sums(
 
 
 def add_block_offsets(
-    offsets: TileTensor[IDTYPE, type_of(layout_cn_flat), MutAnyOrigin],
-    block_sums: TileTensor[IDTYPE, type_of(layout_blocksums), MutAnyOrigin],
+    offsets: MutTileTensor[
+        IDTYPE, type_of(layout_cn_flat), MutUnsafeUntrackedOrigin
+    ],
+    block_sums: MutTileTensor[
+        IDTYPE, type_of(layout_blocksums), MutUnsafeUntrackedOrigin
+    ],
     n_items: Int32,
 ):
     """Level 3: fold each block's base offset into its elements."""
-    var gid = Int(global_idx.x)
+    var gid = global_idx.x
     if gid >= Int(n_items):
         return
     offsets[gid] = rebind[Scalar[IDTYPE]](offsets[gid]) + rebind[
@@ -320,18 +344,30 @@ def add_block_offsets(
 
 
 def emit_isects(
-    bboxes: TileTensor[IDTYPE, type_of(layout_cn4), MutAnyOrigin],
-    depths: TileTensor[DTYPE, type_of(layout_cn_f), MutAnyOrigin],
-    offsets: TileTensor[IDTYPE, type_of(layout_cn_i), MutAnyOrigin],
-    counts: TileTensor[IDTYPE, type_of(layout_cn_i), MutAnyOrigin],
-    keys: TileTensor[KDTYPE, type_of(layout_isects), MutAnyOrigin],
-    vals: TileTensor[IDTYPE, type_of(layout_isects), MutAnyOrigin],
+    bboxes: MutTileTensor[
+        IDTYPE, type_of(layout_cn4), MutUnsafeUntrackedOrigin
+    ],
+    depths: MutTileTensor[
+        DTYPE, type_of(layout_cn_f), MutUnsafeUntrackedOrigin
+    ],
+    offsets: MutTileTensor[
+        IDTYPE, type_of(layout_cn_i), MutUnsafeUntrackedOrigin
+    ],
+    counts: MutTileTensor[
+        IDTYPE, type_of(layout_cn_i), MutUnsafeUntrackedOrigin
+    ],
+    keys: MutTileTensor[
+        KDTYPE, type_of(layout_isects), MutUnsafeUntrackedOrigin
+    ],
+    vals: MutTileTensor[
+        IDTYPE, type_of(layout_isects), MutUnsafeUntrackedOrigin
+    ],
     n_gaussians: Int32,
     n_tiles_x: Int32,
     n_tiles_total: Int32,
 ):
-    var g = Int(global_idx.x)
-    var cid = Int(block_idx.y)
+    var g = global_idx.x
+    var cid = block_idx.y
     if g >= Int(n_gaussians):
         return
     var count = Int(rebind[Scalar[IDTYPE]](counts[cid, g]))
@@ -362,8 +398,12 @@ def emit_isects(
 
 
 def radix_histogram(
-    keys: TileTensor[KDTYPE, type_of(layout_isects), MutAnyOrigin],
-    hist: TileTensor[IDTYPE, type_of(layout_cn_flat), MutAnyOrigin],
+    keys: MutTileTensor[
+        KDTYPE, type_of(layout_isects), MutUnsafeUntrackedOrigin
+    ],
+    hist: MutTileTensor[
+        IDTYPE, type_of(layout_cn_flat), MutUnsafeUntrackedOrigin
+    ],
     n_items: Int32,
     shift: Int32,
     n_blocks: Int32,
@@ -374,11 +414,11 @@ def radix_histogram(
     each block the base offset of each of its digits -- which is what makes
     the scatter stable.
     """
-    var tid = Int(thread_idx.x)
-    var blk = Int(block_idx.x)
+    var tid = thread_idx.x
+    var blk = block_idx.x
     var n = Int(n_items)
 
-    var sh = stack_allocation[IDTYPE, address_space=AddressSpace.SHARED](
+    var sh = stack_allocation[IDTYPE, address_space=AddressSpace.shared](
         layout_radix_sh
     )
     comptime for d in range(RADIX):
@@ -407,11 +447,21 @@ def radix_histogram(
 
 
 def radix_scatter(
-    keys_in: TileTensor[KDTYPE, type_of(layout_isects), MutAnyOrigin],
-    vals_in: TileTensor[IDTYPE, type_of(layout_isects), MutAnyOrigin],
-    keys_out: TileTensor[KDTYPE, type_of(layout_isects), MutAnyOrigin],
-    vals_out: TileTensor[IDTYPE, type_of(layout_isects), MutAnyOrigin],
-    hist: TileTensor[IDTYPE, type_of(layout_cn_flat), MutAnyOrigin],
+    keys_in: MutTileTensor[
+        KDTYPE, type_of(layout_isects), MutUnsafeUntrackedOrigin
+    ],
+    vals_in: MutTileTensor[
+        IDTYPE, type_of(layout_isects), MutUnsafeUntrackedOrigin
+    ],
+    keys_out: MutTileTensor[
+        KDTYPE, type_of(layout_isects), MutUnsafeUntrackedOrigin
+    ],
+    vals_out: MutTileTensor[
+        IDTYPE, type_of(layout_isects), MutUnsafeUntrackedOrigin
+    ],
+    hist: MutTileTensor[
+        IDTYPE, type_of(layout_cn_flat), MutUnsafeUntrackedOrigin
+    ],
     n_items: Int32,
     shift: Int32,
     n_blocks: Int32,
@@ -423,11 +473,11 @@ def radix_scatter(
     base, this thread's slot within the block's run of that digit, and a
     running count over the thread's own elements, which it walks in order.
     """
-    var tid = Int(thread_idx.x)
-    var blk = Int(block_idx.x)
+    var tid = thread_idx.x
+    var blk = block_idx.x
     var n = Int(n_items)
 
-    var sh = stack_allocation[IDTYPE, address_space=AddressSpace.SHARED](
+    var sh = stack_allocation[IDTYPE, address_space=AddressSpace.shared](
         layout_radix_sh
     )
     comptime for d in range(RADIX):
@@ -474,14 +524,10 @@ def radix_scatter(
 
 def radix_sort_pairs(
     ctx: DeviceContext,
-    keys_a: TileTensor[KDTYPE, type_of(layout_isects), MutAnyOrigin],
-    vals_a: TileTensor[IDTYPE, type_of(layout_isects), MutAnyOrigin],
-    keys_b: TileTensor[KDTYPE, type_of(layout_isects), MutAnyOrigin],
-    vals_b: TileTensor[IDTYPE, type_of(layout_isects), MutAnyOrigin],
-    hist: TileTensor[IDTYPE, type_of(layout_cn_flat), MutAnyOrigin],
-    hist_off: TileTensor[IDTYPE, type_of(layout_cn_flat), MutAnyOrigin],
-    block_sums: TileTensor[IDTYPE, type_of(layout_blocksums), MutAnyOrigin],
-    scratch: TileTensor[IDTYPE, type_of(layout_one), MutAnyOrigin],
+    hist: MutTileTensor[IDTYPE, type_of(layout_cn_flat), _],
+    hist_off: MutTileTensor[IDTYPE, type_of(layout_cn_flat), _],
+    block_sums: MutTileTensor[IDTYPE, type_of(layout_blocksums), _],
+    scratch: MutTileTensor[IDTYPE, type_of(layout_one), _],
     keys_a_buf: DeviceBuffer[KDTYPE],
     vals_a_buf: DeviceBuffer[IDTYPE],
     keys_b_buf: DeviceBuffer[KDTYPE],
@@ -495,6 +541,11 @@ def radix_sort_pairs(
     An odd pass count would strand the result in `b`, so it is copied back --
     callers always read `a` and never have to track parity.
     """
+    var keys_a = TileTensor(keys_a_buf, layout_isects)
+    var vals_a = TileTensor(vals_a_buf, layout_isects)
+    var keys_b = TileTensor(keys_b_buf, layout_isects)
+    var vals_b = TileTensor(vals_b_buf, layout_isects)
+
     var n_blocks = ceildiv(n_isects, RADIX_EPB)
     var hist_size = RADIX * n_blocks
     var scan_blocks = ceildiv(hist_size, SCAN_BLOCK)
@@ -582,14 +633,18 @@ def radix_sort_pairs(
 
 
 def bitonic_step(
-    keys: TileTensor[KDTYPE, type_of(layout_isects), MutAnyOrigin],
-    vals: TileTensor[IDTYPE, type_of(layout_isects), MutAnyOrigin],
+    keys: MutTileTensor[
+        KDTYPE, type_of(layout_isects), MutUnsafeUntrackedOrigin
+    ],
+    vals: MutTileTensor[
+        IDTYPE, type_of(layout_isects), MutUnsafeUntrackedOrigin
+    ],
     n_pow2: Int32,
     k: Int32,
     j: Int32,
 ):
     """One compare-exchange stage of a bitonic sort over `keys`/`vals`."""
-    var i = Int(global_idx.x)
+    var i = global_idx.x
     if i >= Int(n_pow2):
         return
     var partner = i ^ Int(j)
@@ -608,8 +663,12 @@ def bitonic_step(
 
 
 def write_tile_offsets(
-    keys: TileTensor[KDTYPE, type_of(layout_isects), MutAnyOrigin],
-    tile_offsets: TileTensor[IDTYPE, type_of(layout_tiles_flat), MutAnyOrigin],
+    keys: MutTileTensor[
+        KDTYPE, type_of(layout_isects), MutUnsafeUntrackedOrigin
+    ],
+    tile_offsets: MutTileTensor[
+        IDTYPE, type_of(layout_tiles_flat), MutUnsafeUntrackedOrigin
+    ],
     n_isects: Int32,
 ):
     """Mark where each tile's run starts in the sorted intersection list.
@@ -619,7 +678,7 @@ def write_tile_offsets(
     the rasterizer. Tiles past the final key keep the `n_isects` fill applied
     before launch.
     """
-    var i = Int(global_idx.x)
+    var i = global_idx.x
     if i >= Int(n_isects):
         return
     var cur = Int(rebind[Scalar[KDTYPE]](keys[i]) >> 32)

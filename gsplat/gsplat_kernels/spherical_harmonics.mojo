@@ -10,9 +10,9 @@ Degree 0 reduces to `C0 * c0 + 0.5`, exactly the constant-colour path, so a
 degree-0 file renders identically whether or not this pass runs.
 """
 
-from std.gpu import block_idx, global_idx
+from max.gpu import block_idx, global_idx
 from std.math import sqrt
-from layout import TileTensor
+from layout import MutTileTensor
 
 from gsplat_kernels.config import (
     CDIM,
@@ -44,7 +44,9 @@ comptime SH_C3_6: Float32 = -0.5900435899266435
 
 
 def _sh_coeff(
-    sh: TileTensor[DTYPE, type_of(layout_sh), MutAnyOrigin], g: Int, i: Int
+    sh: MutTileTensor[DTYPE, type_of(layout_sh), MutUnsafeUntrackedOrigin],
+    g: Int,
+    i: Int,
 ) -> Vec3:
     return Vec3(
         rebind[Scalar[DTYPE]](sh[g, i, 0]),
@@ -54,12 +56,16 @@ def _sh_coeff(
 
 
 def compute_colors_from_sh(
-    sh: TileTensor[
-        DTYPE, type_of(layout_sh), MutAnyOrigin
+    sh: MutTileTensor[
+        DTYPE, type_of(layout_sh), MutUnsafeUntrackedOrigin
     ],  # [N, SH_COEFFS, 3]
-    means: TileTensor[DTYPE, type_of(layout_n3), MutAnyOrigin],
-    viewmats: TileTensor[DTYPE, type_of(layout_viewmats), MutAnyOrigin],
-    colors: TileTensor[DTYPE, type_of(layout_cn_cdim), MutAnyOrigin],
+    means: MutTileTensor[DTYPE, type_of(layout_n3), MutUnsafeUntrackedOrigin],
+    viewmats: MutTileTensor[
+        DTYPE, type_of(layout_viewmats), MutUnsafeUntrackedOrigin
+    ],
+    colors: MutTileTensor[
+        DTYPE, type_of(layout_cn_cdim), MutUnsafeUntrackedOrigin
+    ],
     n_gaussians: Int32,
     degree: Int32,
 ):
@@ -67,8 +73,8 @@ def compute_colors_from_sh(
     comptime assert colors.flat_rank == 3
     comptime assert CDIM == 3, "SH evaluation assumes RGB"
 
-    var g = Int(global_idx.x)
-    var cid = Int(block_idx.y)
+    var g = global_idx.x
+    var cid = block_idx.y
     if g >= Int(n_gaussians):
         return
 

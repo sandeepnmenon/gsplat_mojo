@@ -607,8 +607,6 @@ def main() raises:
     sorted_buf.enqueue_fill(-1)
     var keys = TileTensor(keys_buf, layout_isects)
     var sorted_ids = TileTensor(sorted_buf, layout_isects)
-    var keys_alt = TileTensor(keys_alt_buf, layout_isects)
-    var vals_alt = TileTensor(vals_alt_buf, layout_isects)
     var hist = TileTensor(hist_buf, layout_cn_flat)
     var hist_off = TileTensor(histoff_buf, layout_cn_flat)
     var scratch = TileTensor(scratch_buf, layout_one)
@@ -628,10 +626,6 @@ def main() raises:
     )
     radix_sort_pairs(
         ctx,
-        keys,
-        sorted_ids,
-        keys_alt,
-        vals_alt,
         hist,
         hist_off,
         block_sums,

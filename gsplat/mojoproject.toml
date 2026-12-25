@@ -1,6 +1,6 @@
 [project]
 authors = ["Sandeep Menon"]
-channels = ["https://conda.modular.com/max-nightly", "https://conda.modular.com/max", "https://repo.prefix.dev/modular-community", "conda-forge"]
+channels = ["https://conda.modular.com/max-nightly", "conda-forge"]
 name = "gsplat"
 platforms = ["linux-64"]
 version = "0.1.0a0"
@@ -12,5 +12,5 @@ render-ply = "mojo run -I . -I tests tests/render_ply.mojo"
 sh = "mojo run -I . -I tests tests/sh_test.mojo"
 
 [dependencies]
-max = "*"
-mojo = "*"
+max-core = "==27.1.0.dev2026122405"
+mojo = "==1.4.0.dev2026122405"

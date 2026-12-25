@@ -212,7 +212,6 @@ def main() raises:
     var means_h = ctx.enqueue_create_host_buffer[DTYPE](N_MAX * 3)
     var quats_h = ctx.enqueue_create_host_buffer[DTYPE](N_MAX * 4)
     var scales_h = ctx.enqueue_create_host_buffer[DTYPE](N_MAX * 3)
-    var colors_h = ctx.enqueue_create_host_buffer[DTYPE](C * N_MAX * CDIM)
     var sh_h = ctx.enqueue_create_host_buffer[DTYPE](n_gauss * SH_COEFFS * 3)
     var opac_h = ctx.enqueue_create_host_buffer[DTYPE](C * N_MAX)
     var bg_h = ctx.enqueue_create_host_buffer[DTYPE](C * CDIM)
@@ -380,8 +379,6 @@ def main() raises:
     sorted_buf.enqueue_fill(-1)
     var keys = TileTensor(keys_buf, layout_isects)
     var sorted_ids = TileTensor(sorted_buf, layout_isects)
-    var keys_alt = TileTensor(keys_alt_buf, layout_isects)
-    var vals_alt = TileTensor(vals_alt_buf, layout_isects)
     var hist = TileTensor(hist_buf, layout_cn_flat)
     var hist_off = TileTensor(histoff_buf, layout_cn_flat)
     var scratch = TileTensor(scratch_buf, layout_one)
@@ -402,10 +399,6 @@ def main() raises:
     print("  radix sort:", RADIX_PASSES, "passes over", n_rblocks, "blocks")
     radix_sort_pairs(
         ctx,
-        keys,
-        sorted_ids,
-        keys_alt,
-        vals_alt,
         hist,
         hist_off,
         block_sums,
@@ -514,10 +507,9 @@ def main() raises:
                     lit += 1
 
     var hdr = String("P6\n") + String(IMG_W) + " " + String(IMG_H) + "\n255\n"
-    var out = open(OUT_PATH, "w")
-    out.write(hdr)
-    out.write_bytes(pixels)
-    out.close()
+    with open(OUT_PATH, "w") as out:
+        out.write(hdr)
+        out.write_bytes(pixels)
     print("  wrote", OUT_PATH)
     print(
         "  coverage:",
