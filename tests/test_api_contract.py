@@ -35,7 +35,7 @@ def _ray_call(*inputs: torch.Tensor, **kwargs: object) -> object:
 
 def test_ewa_default_is_explicitly_unavailable() -> None:
     with pytest.raises(
-        NotImplementedError, match="renderer='ewa' is not available in Phase 0"
+        NotImplementedError, match="renderer='ewa' is not available yet"
     ):
         rasterization(*_cpu_inputs(), 1024, 768)
 
@@ -53,7 +53,7 @@ def test_ray_rejects_cpu_before_loading_kernels() -> None:
 def test_inference_only_rejects_gradients() -> None:
     inputs = list(_cpu_inputs())
     inputs[0] = inputs[0].requires_grad_()
-    with pytest.raises(RuntimeError, match="Phase 0 is inference-only"):
+    with pytest.raises(RuntimeError, match="gsplat-mojo is inference-only"):
         _ray_call(*inputs)
 
 

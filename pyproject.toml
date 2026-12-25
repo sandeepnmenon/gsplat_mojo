@@ -5,11 +5,11 @@ build-backend = "hatchling.build"
 [project]
 name = "gsplat-mojo"
 version = "0.1.0a0"
-description = "Inference-first PyTorch bindings for Mojo Gaussian splatting kernels"
+description = "3D Gaussian Splatting in Mojo, with an experimental PyTorch binding"
 readme = "README.md"
 requires-python = ">=3.11,<3.14"
 license = { file = "LICENSE" }
-authors = [{ name = "Sandeep Menon", email = "s.menon@kodiak.ai" }]
+authors = [{ name = "Sandeep Menon" }]
 classifiers = [
   "Development Status :: 2 - Pre-Alpha",
   "Environment :: GPU :: NVIDIA CUDA",
@@ -48,12 +48,12 @@ packages = ["src/gsplat_mojo"]
 
 [tool.hatch.build.targets.sdist]
 include = [
-  "docs",
   "gsplat/gsplat_kernels",
   "src/gsplat_mojo",
   "tests",
   "LICENSE",
   "README.md",
+  "ROADMAP.md",
   "pyproject.toml",
 ]
 

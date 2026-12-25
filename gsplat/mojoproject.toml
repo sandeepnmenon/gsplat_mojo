@@ -1,5 +1,5 @@
 [project]
-authors = ["Sandeep Menon <s.menon@kodiak.ai>"]
+authors = ["Sandeep Menon"]
 channels = ["https://conda.modular.com/max-nightly", "https://conda.modular.com/max", "https://repo.prefix.dev/modular-community", "conda-forge"]
 name = "gsplat"
 platforms = ["linux-64"]

@@ -37,7 +37,7 @@ def _check_tensor(
         raise ValueError(f"{name} must be contiguous")
     if value.requires_grad:
         raise RuntimeError(
-            f"{name} requires gradients, but gsplat-mojo Phase 0 is inference-only"
+            f"{name} requires gradients, but gsplat-mojo is inference-only"
         )
     if not value.is_cuda:
         raise RuntimeError(f"{name} must be a CUDA tensor, got device {value.device}")
@@ -71,10 +71,10 @@ def validate_inputs(
     if type(renderer) is not str:
         raise TypeError(f"renderer must be str, got {type(renderer).__name__}")
     if renderer == "ewa":
-        raise NotImplementedError("renderer='ewa' is not available in Phase 0")
+        raise NotImplementedError("renderer='ewa' is not available yet")
     if renderer != "ray":
         raise NotImplementedError(
-            f"renderer={renderer!r} is not available; Phase 0 supports only 'ray'"
+            f"renderer={renderer!r} is not available; use 'ray'"
         )
 
     for name, value in (("width", width), ("height", height)):
@@ -104,10 +104,10 @@ def validate_inputs(
         _check_exact_type("tile_size", tile_size, int)
     if sh_degree is not None:
         raise NotImplementedError(
-            f"sh_degree={sh_degree!r} is not available in Phase 0"
+            f"sh_degree={sh_degree!r} is not available yet"
         )
     if backgrounds is not None:
-        raise NotImplementedError("backgrounds is not available in Phase 0")
+        raise NotImplementedError("backgrounds is not available yet")
 
     expected_options = (
         ("width", width, 1024),

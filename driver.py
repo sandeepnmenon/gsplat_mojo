@@ -1,4 +1,4 @@
-"""Package-facing smoke example for the experimental Phase 0 ray renderer.
+"""Package-facing smoke example for the experimental ray renderer.
 
 Install the project first, then run ``python driver.py`` from the repository
 root. The public API keeps all inputs and outputs on the active CUDA device.
@@ -13,7 +13,7 @@ from gsplat_mojo import rasterization
 
 def main() -> None:
     if not torch.cuda.is_available():
-        raise SystemExit("gsplat-mojo Phase 0 requires a CUDA accelerator")
+        raise SystemExit("gsplat-mojo requires a CUDA accelerator")
 
     device = torch.device("cuda", torch.cuda.current_device())
     means = torch.tensor([[0.0, 0.0, 2.0]], device=device)
