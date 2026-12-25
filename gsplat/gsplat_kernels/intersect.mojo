@@ -1,76 +1,56 @@
 """Tile/gaussian intersection and depth sort.
 
-Produces the two arrays the rasterizer consumes:
-
-  * `flatten_ids[i]`  -- gaussian id for the i-th intersection
-  * `tile_offsets[t]` -- where tile t's run begins inside `flatten_ids`
-
-Pipeline, all on device except the two small counts read back to size the
-launches:
+Produces what the rasterizer consumes: for every tile, the gaussians that may
+touch it, front to back. All of it runs on the device except one count, read
+back to size the sort:
 
   1. `project_and_count`  project each gaussian, bound its screen footprint,
                           clip that to the tile grid, count covered tiles
-  2. `scan_block` /       two-level exclusive prefix sum over the counts ->
-     `scan_block_sums` /  per-gaussian write offset into the flat list
-     `add_block_offsets`
+  2. `PrefixSum`          per-gaussian write offset into the flat list
   3. `emit_isects`        write one (key, gaussian) pair per covered tile,
                           key = (tile << 32) | float_bits(depth)
-  4. `radix_histogram` /  LSD radix sort by key: groups by tile, depth-ordered
-     `radix_scatter`      within a tile, which is exactly the front-to-back
-                          order the rasterizer composites in. `bitonic_step`
-                          is kept as a simple reference implementation for the
-                          sort tests to check the radix sort against.
+  4. `radix_sort_pairs`   groups by tile, depth-ordered within a tile
   5. `write_tile_offsets` run-boundary scan over the sorted keys
 
 The footprint bound in step 1 is the usual EWA projection of the 3D
 covariance -- it is used *only* to decide which tiles to visit. Shading still
-uses the exact ray/gaussian intersection in `gsplat_forward.mojo`, so the
-bound only has to be conservative, never exact.
+uses the exact ray/gaussian intersection in `rasterize.mojo`, so the bound only
+has to be conservative, never exact.
 """
 
-from max.gpu import block_dim, block_idx, global_idx, thread_idx
-from std.math import ceildiv, log, sqrt
+from std.bit import bit_width
+from std.math import ceil, ceildiv, log, sqrt
+from max.gpu import block_idx, global_idx
 from max.gpu.host import DeviceBuffer, DeviceContext
-from max.gpu.memory import AddressSpace
-from max.gpu.sync import barrier
-from layout import MutTileTensor, TileTensor, row_major, stack_allocation
+from layout import Idx, ImmTileTensor, MutTileTensor, TileTensor, row_major
 
 from gsplat_kernels.config import (
+    COUNT_MAX,
     DTYPE,
     IDTYPE,
     KDTYPE,
     MIN_ALPHA,
-    RADIX,
-    RADIX_BITS,
-    RADIX_EPB,
-    RADIX_EPT,
-    RADIX_PASSES,
-    RADIX_TPB,
-    SCAN_BLOCK,
-    SCAN_WIDTH,
-    SCAN_STEPS,
-    SCAN_WIDTH,
+    TILE,
+    TPB,
     Z_NEAR,
-    layout_blocksums,
-    layout_cn,
-    layout_cn4,
-    layout_cn_flat,
-    layout_cn_f,
-    layout_cn_i,
-    layout_intrinsics,
-    layout_isects,
-    layout_n3,
-    layout_n4,
-    layout_one,
-    layout_radix_sh,
-    layout_tiles_flat,
-    layout_viewmats,
+    LayoutC33,
+    LayoutC44,
+    LayoutCN,
+    LayoutCN4,
+    LayoutN,
+    LayoutN3,
+    LayoutN4,
 )
-from gsplat_kernels.utils_t import Mat3, matmul3x3, quat_to_rotmat, transpose
+from gsplat_kernels.scan import PrefixSum
+from gsplat_kernels.sort import radix_sort_pairs
+from gsplat_kernels.utils_t import (
+    Mat3,
+    load_pose,
+    matmul3x3,
+    quat_to_rotmat,
+    transpose,
+)
 from gsplat_kernels.vec import Vec3, Vec4
-
-# Sentinel key for bitonic padding: sorts after every real key.
-comptime KEY_MAX = UInt64(0xFFFFFFFFFFFFFFFF)
 
 # Dilation added to the projected 2D covariance, as in 3DGS. It only grows
 # the bound, so culling stays conservative.
@@ -84,104 +64,72 @@ def _cutoff_sigma(opacity: Float32) -> Float32:
     Tying the bound to MIN_ALPHA means the culling agrees with the test the
     rasterizer actually applies, instead of a hard-coded 3 sigma.
     """
-    var ratio = opacity / Float32(MIN_ALPHA)
+    var ratio = opacity / MIN_ALPHA
     if ratio <= 1.0:
         return 0.0
     return sqrt(2.0 * log(ratio))
 
 
 def project_and_count(
-    means: MutTileTensor[DTYPE, type_of(layout_n3), MutUnsafeUntrackedOrigin],
-    scales: MutTileTensor[DTYPE, type_of(layout_n3), MutUnsafeUntrackedOrigin],
-    quats: MutTileTensor[DTYPE, type_of(layout_n4), MutUnsafeUntrackedOrigin],
-    opacities: MutTileTensor[
-        DTYPE, type_of(layout_cn), MutUnsafeUntrackedOrigin
-    ],
-    viewmats: MutTileTensor[
-        DTYPE, type_of(layout_viewmats), MutUnsafeUntrackedOrigin
-    ],
-    Ks: MutTileTensor[
-        DTYPE, type_of(layout_intrinsics), MutUnsafeUntrackedOrigin
-    ],
-    counts: MutTileTensor[
-        IDTYPE, type_of(layout_cn_i), MutUnsafeUntrackedOrigin
-    ],
-    bboxes: MutTileTensor[
-        IDTYPE, type_of(layout_cn4), MutUnsafeUntrackedOrigin
-    ],
-    depths: MutTileTensor[
-        DTYPE, type_of(layout_cn_f), MutUnsafeUntrackedOrigin
-    ],
-    n_gaussians: Int32,
+    means: ImmTileTensor[DTYPE, LayoutN3, ImmUnsafeUntrackedOrigin],
+    quats: ImmTileTensor[DTYPE, LayoutN4, ImmUnsafeUntrackedOrigin],
+    scales: ImmTileTensor[DTYPE, LayoutN3, ImmUnsafeUntrackedOrigin],
+    opacities: ImmTileTensor[DTYPE, LayoutCN, ImmUnsafeUntrackedOrigin],
+    viewmats: ImmTileTensor[DTYPE, LayoutC44, ImmUnsafeUntrackedOrigin],
+    ks: ImmTileTensor[DTYPE, LayoutC33, ImmUnsafeUntrackedOrigin],
+    counts: MutTileTensor[IDTYPE, LayoutCN, MutUnsafeUntrackedOrigin],
+    bboxes: MutTileTensor[IDTYPE, LayoutCN4, MutUnsafeUntrackedOrigin],
+    depths: MutTileTensor[DTYPE, LayoutCN, MutUnsafeUntrackedOrigin],
     n_tiles_x: Int32,
     n_tiles_y: Int32,
-    tile_size: Int32,
 ):
+    """Count the tiles each gaussian may touch.
+
+    `bboxes` is the half-open tile range (x0, y0, x1, y1). It and `depths` are
+    only written for gaussians with a non-zero count.
+    """
     comptime assert means.flat_rank == 2
-    comptime assert bboxes.flat_rank == 3
+    comptime assert quats.flat_rank == 2
+    comptime assert scales.flat_rank == 2
+    comptime assert opacities.flat_rank == 2
+    comptime assert ks.flat_rank == 3
     comptime assert counts.flat_rank == 2
-    comptime assert Ks.flat_rank == 3
+    comptime assert bboxes.flat_rank == 3
+    comptime assert depths.flat_rank == 2
 
     var g = global_idx.x
     var cid = block_idx.y
-    if g >= Int(n_gaussians):
+    if g >= Int(means.dim[0]()):
         return
-
-    var ntx = Int(n_tiles_x)
-    var nty = Int(n_tiles_y)
-    var tsize = Int(tile_size)
-
     counts[cid, g] = 0
-    bboxes[cid, g, 0] = 0
-    bboxes[cid, g, 1] = 0
-    bboxes[cid, g, 2] = 0
-    bboxes[cid, g, 3] = 0
-    depths[cid, g] = 0.0
 
     # World -> camera.
-    var rv = Mat3()
-    comptime for r in range(3):
-        comptime for cc in range(3):
-            rv[r, cc] = rebind[Scalar[DTYPE]](viewmats[cid, r, cc])
-    var tv = Vec3(
-        rebind[Scalar[DTYPE]](viewmats[cid, 0, 3]),
-        rebind[Scalar[DTYPE]](viewmats[cid, 1, 3]),
-        rebind[Scalar[DTYPE]](viewmats[cid, 2, 3]),
-    )
-    var mean = Vec3(
-        rebind[Scalar[DTYPE]](means[g, 0]),
-        rebind[Scalar[DTYPE]](means[g, 1]),
-        rebind[Scalar[DTYPE]](means[g, 2]),
-    )
-    var pc = rv * mean + tv
+    var pose = load_pose(viewmats, cid)
+    var mean = Vec3(means[g, 0], means[g, 1], means[g, 2])
+    var pc = pose.rotation * mean + pose.translation
     var z = pc[2]
     if z < Z_NEAR:
         return  # behind the camera or too close: contributes nothing
 
-    var opacity = rebind[Scalar[DTYPE]](opacities[cid, g])
-    var kappa = _cutoff_sigma(opacity)
+    var kappa = _cutoff_sigma(opacities[cid, g])
     if kappa <= 0.0:
         return  # too faint to reach MIN_ALPHA anywhere
 
-    var fx = rebind[Scalar[DTYPE]](Ks[cid, 0, 0])
-    var fy = rebind[Scalar[DTYPE]](Ks[cid, 1, 1])
-    var pcx = rebind[Scalar[DTYPE]](Ks[cid, 0, 2])
-    var pcy = rebind[Scalar[DTYPE]](Ks[cid, 1, 2])
+    var fx: Float32 = ks[cid, 0, 0]
+    var fy: Float32 = ks[cid, 1, 1]
+    var pcx: Float32 = ks[cid, 0, 2]
+    var pcy: Float32 = ks[cid, 1, 2]
 
     # World covariance Sigma = R S^2 R^T, then rotated into camera space.
-    var quat = Vec4(
-        rebind[Scalar[DTYPE]](quats[g, 0]),
-        rebind[Scalar[DTYPE]](quats[g, 1]),
-        rebind[Scalar[DTYPE]](quats[g, 2]),
-        rebind[Scalar[DTYPE]](quats[g, 3]),
+    var rot = quat_to_rotmat(
+        Vec4(quats[g, 0], quats[g, 1], quats[g, 2], quats[g, 3])
     )
-    var rot = quat_to_rotmat(quat)
-    var s0 = rebind[Scalar[DTYPE]](scales[g, 0])
-    var s1 = rebind[Scalar[DTYPE]](scales[g, 1])
-    var s2 = rebind[Scalar[DTYPE]](scales[g, 2])
-    var ssq = Mat3.diagonal(s0 * s0, s1 * s1, s2 * s2)
+    var s = Vec3(scales[g, 0], scales[g, 1], scales[g, 2])
+    var ssq = Mat3.diagonal(s[0] * s[0], s[1] * s[1], s[2] * s[2])
     var cov_world = matmul3x3(matmul3x3(rot, ssq), transpose(rot))
-    var cov_cam = matmul3x3(matmul3x3(rv, cov_world), transpose(rv))
+    var cov_cam = matmul3x3(
+        matmul3x3(pose.rotation, cov_world), transpose(pose.rotation)
+    )
 
     # Perspective Jacobian at pc, as a 2x3.
     var inv_z = 1.0 / z
@@ -214,479 +162,177 @@ def project_and_count(
     var sx = fx * pc[0] * inv_z + pcx
     var sy = fy * pc[1] * inv_z + pcy
 
-    # Half-open tile bounds, clipped to the grid.
-    var tx0 = Int((sx - radius) / Float32(tsize))
-    var tx1 = Int(ceildiv(sx + radius, Float32(tsize)))
-    var ty0 = Int((sy - radius) / Float32(tsize))
-    var ty1 = Int(ceildiv(sy + radius, Float32(tsize)))
-    if tx0 < 0:
-        tx0 = 0
-    if ty0 < 0:
-        ty0 = 0
-    if tx1 > ntx:
-        tx1 = ntx
-    if ty1 > nty:
-        ty1 = nty
-    if tx1 <= tx0 or ty1 <= ty0:
+    # Half-open tile bounds, clipped to the grid while still in float, since a
+    # gaussian near the camera can project beyond the integer range.
+    comptime tile = Float32(TILE)
+    var x_max = Float32(n_tiles_x)
+    var y_max = Float32(n_tiles_y)
+    var x0 = Int32(((sx - radius) / tile).clamp(0.0, x_max))
+    var y0 = Int32(((sy - radius) / tile).clamp(0.0, y_max))
+    var x1 = Int32(ceil((sx + radius) / tile).clamp(0.0, x_max))
+    var y1 = Int32(ceil((sy + radius) / tile).clamp(0.0, y_max))
+    if x1 <= x0 or y1 <= y0:
         return  # entirely off screen
 
-    counts[cid, g] = Int32((tx1 - tx0) * (ty1 - ty0))
-    bboxes[cid, g, 0] = Int32(tx0)
-    bboxes[cid, g, 1] = Int32(ty0)
-    bboxes[cid, g, 2] = Int32(tx1)
-    bboxes[cid, g, 3] = Int32(ty1)
+    counts[cid, g] = (x1 - x0) * (y1 - y0)
+    bboxes[cid, g, 0] = x0
+    bboxes[cid, g, 1] = y0
+    bboxes[cid, g, 2] = x1
+    bboxes[cid, g, 3] = y1
     depths[cid, g] = z
 
 
-def scan_block(
-    counts: MutTileTensor[
-        IDTYPE, type_of(layout_cn_flat), MutUnsafeUntrackedOrigin
-    ],
-    offsets: MutTileTensor[
-        IDTYPE, type_of(layout_cn_flat), MutUnsafeUntrackedOrigin
-    ],
-    block_sums: MutTileTensor[
-        IDTYPE, type_of(layout_blocksums), MutUnsafeUntrackedOrigin
-    ],
-    n_items: Int32,
-):
-    """Level 1 of the scan: exclusive prefix sum within each block.
-
-    Also records the block's own total so level 2 can offset it. `counts` must
-    be zero-filled past the live gaussian count, since the scan always covers
-    the full capacity.
-    """
-    comptime assert counts.flat_rank == 1
-    var tid = thread_idx.x
-    var gid = block_idx.x * SCAN_BLOCK + tid
-    var n = Int(n_items)
-
-    var sh = stack_allocation[IDTYPE, address_space=AddressSpace.shared](
-        row_major[SCAN_BLOCK]()
-    )
-    var mine: Int32 = 0
-    if gid < n:
-        mine = rebind[Scalar[IDTYPE]](counts[gid])
-    sh[tid] = mine
-    barrier()
-
-    comptime for step in range(SCAN_STEPS):
-        comptime off = 1 << step
-        var acc = rebind[Scalar[IDTYPE]](sh[tid])
-        if tid >= off:
-            acc += rebind[Scalar[IDTYPE]](sh[tid - off])
-        barrier()
-        sh[tid] = acc
-        barrier()
-
-    if gid < n:
-        offsets[gid] = rebind[Scalar[IDTYPE]](sh[tid]) - mine
-    if tid == SCAN_BLOCK - 1:
-        block_sums[block_idx.x] = rebind[Scalar[IDTYPE]](sh[tid])
-
-
-def scan_block_sums(
-    block_sums: MutTileTensor[
-        IDTYPE, type_of(layout_blocksums), MutUnsafeUntrackedOrigin
-    ],
-    total: MutTileTensor[IDTYPE, type_of(layout_one), MutUnsafeUntrackedOrigin],
-    n_blocks: Int32,
-):
-    """Level 2: scan the per-block totals in a single block, in place.
-
-    This is what bounds the whole scan at SCAN_BLOCK * SCAN_WIDTH elements --
-    beyond that this level would itself need to be multi-block.
-    """
-    var tid = thread_idx.x
-    var nb = Int(n_blocks)
-
-    var sh = stack_allocation[IDTYPE, address_space=AddressSpace.shared](
-        row_major[SCAN_WIDTH]()
-    )
-    var mine: Int32 = 0
-    if tid < nb:
-        mine = rebind[Scalar[IDTYPE]](block_sums[tid])
-    sh[tid] = mine
-    barrier()
-
-    comptime for step in range(SCAN_STEPS):
-        comptime off = 1 << step
-        var acc = rebind[Scalar[IDTYPE]](sh[tid])
-        if tid >= off:
-            acc += rebind[Scalar[IDTYPE]](sh[tid - off])
-        barrier()
-        sh[tid] = acc
-        barrier()
-
-    if tid < nb:
-        block_sums[tid] = rebind[Scalar[IDTYPE]](sh[tid]) - mine
-    if tid == 0:
-        # Entries past nb were zeroed, so the last slot is the grand total.
-        total[0] = rebind[Scalar[IDTYPE]](sh[SCAN_WIDTH - 1])
-
-
-def add_block_offsets(
-    offsets: MutTileTensor[
-        IDTYPE, type_of(layout_cn_flat), MutUnsafeUntrackedOrigin
-    ],
-    block_sums: MutTileTensor[
-        IDTYPE, type_of(layout_blocksums), MutUnsafeUntrackedOrigin
-    ],
-    n_items: Int32,
-):
-    """Level 3: fold each block's base offset into its elements."""
-    var gid = global_idx.x
-    if gid >= Int(n_items):
-        return
-    offsets[gid] = rebind[Scalar[IDTYPE]](offsets[gid]) + rebind[
-        Scalar[IDTYPE]
-    ](block_sums[gid // SCAN_BLOCK])
-
-
 def emit_isects(
-    bboxes: MutTileTensor[
-        IDTYPE, type_of(layout_cn4), MutUnsafeUntrackedOrigin
-    ],
-    depths: MutTileTensor[
-        DTYPE, type_of(layout_cn_f), MutUnsafeUntrackedOrigin
-    ],
-    offsets: MutTileTensor[
-        IDTYPE, type_of(layout_cn_i), MutUnsafeUntrackedOrigin
-    ],
-    counts: MutTileTensor[
-        IDTYPE, type_of(layout_cn_i), MutUnsafeUntrackedOrigin
-    ],
-    keys: MutTileTensor[
-        KDTYPE, type_of(layout_isects), MutUnsafeUntrackedOrigin
-    ],
-    vals: MutTileTensor[
-        IDTYPE, type_of(layout_isects), MutUnsafeUntrackedOrigin
-    ],
-    n_gaussians: Int32,
+    counts: ImmTileTensor[IDTYPE, LayoutCN, ImmUnsafeUntrackedOrigin],
+    offsets: ImmTileTensor[IDTYPE, LayoutCN, ImmUnsafeUntrackedOrigin],
+    bboxes: ImmTileTensor[IDTYPE, LayoutCN4, ImmUnsafeUntrackedOrigin],
+    depths: ImmTileTensor[DTYPE, LayoutCN, ImmUnsafeUntrackedOrigin],
+    keys: MutTileTensor[KDTYPE, LayoutN, MutUnsafeUntrackedOrigin],
+    ids: MutTileTensor[IDTYPE, LayoutN, MutUnsafeUntrackedOrigin],
     n_tiles_x: Int32,
-    n_tiles_total: Int32,
+    n_tiles_y: Int32,
 ):
+    """Write a (key, gaussian) pair for every tile a gaussian may touch."""
+    comptime assert counts.flat_rank == 2
+    comptime assert offsets.flat_rank == 2
+    comptime assert bboxes.flat_rank == 3
+    comptime assert depths.flat_rank == 2
+    comptime assert keys.flat_rank == 1
+    comptime assert ids.flat_rank == 1
     var g = global_idx.x
     var cid = block_idx.y
-    if g >= Int(n_gaussians):
-        return
-    var count = Int(rebind[Scalar[IDTYPE]](counts[cid, g]))
-    if count == 0:
+    if g >= Int(counts.dim[1]()) or counts[cid, g] == 0:
         return
 
-    var base = Int(rebind[Scalar[IDTYPE]](offsets[cid, g]))
-    var tx0 = Int(rebind[Scalar[IDTYPE]](bboxes[cid, g, 0]))
-    var ty0 = Int(rebind[Scalar[IDTYPE]](bboxes[cid, g, 1]))
-    var tx1 = Int(rebind[Scalar[IDTYPE]](bboxes[cid, g, 2]))
-    var ty1 = Int(rebind[Scalar[IDTYPE]](bboxes[cid, g, 3]))
-    var ntx = Int(n_tiles_x)
-
-    # Camera-space depth as sortable bits. Depth is > 0 here (Z_NEAR clipped),
-    # and for positive IEEE floats the bit pattern orders the same as the
-    # value, so the raw bits can go straight into the low half of the key.
-    var depth_bits = UInt64(
-        rebind[Scalar[DTYPE]](depths[cid, g]).to_bits[DType.uint32]()
-    )
-
-    var w = 0
-    for ty in range(ty0, ty1):
-        for tx in range(tx0, tx1):
-            var tile = cid * Int(n_tiles_total) + ty * ntx + tx
-            keys[base + w] = (UInt64(tile) << 32) | depth_bits
-            vals[base + w] = Int32(g)
-            w += 1
-
-
-def radix_histogram(
-    keys: MutTileTensor[
-        KDTYPE, type_of(layout_isects), MutUnsafeUntrackedOrigin
-    ],
-    hist: MutTileTensor[
-        IDTYPE, type_of(layout_cn_flat), MutUnsafeUntrackedOrigin
-    ],
-    n_items: Int32,
-    shift: Int32,
-    n_blocks: Int32,
-):
-    """Count digit occurrences per block, into a bucket-major histogram.
-
-    `hist` is laid out [digit][block] so that a plain prefix sum over it gives
-    each block the base offset of each of its digits -- which is what makes
-    the scatter stable.
-    """
-    var tid = thread_idx.x
-    var blk = block_idx.x
-    var n = Int(n_items)
-
-    var sh = stack_allocation[IDTYPE, address_space=AddressSpace.shared](
-        layout_radix_sh
-    )
-    comptime for d in range(RADIX):
-        sh[d * RADIX_TPB + tid] = 0
-    barrier()
-
-    var base = blk * RADIX_EPB + tid * RADIX_EPT
-    for e in range(RADIX_EPT):
-        var idx = base + e
-        if idx < n:
-            var dg = Int(
-                (rebind[Scalar[KDTYPE]](keys[idx]) >> UInt64(Int(shift)))
-                & UInt64(RADIX - 1)
-            )
-            sh[dg * RADIX_TPB + tid] = (
-                rebind[Scalar[IDTYPE]](sh[dg * RADIX_TPB + tid]) + 1
-            )
-    barrier()
-
-    # One thread per digit folds that digit's per-thread counts together.
-    if tid < RADIX:
-        var acc: Int32 = 0
-        for t in range(RADIX_TPB):
-            acc += rebind[Scalar[IDTYPE]](sh[tid * RADIX_TPB + t])
-        hist[tid * Int(n_blocks) + blk] = acc
-
-
-def radix_scatter(
-    keys_in: MutTileTensor[
-        KDTYPE, type_of(layout_isects), MutUnsafeUntrackedOrigin
-    ],
-    vals_in: MutTileTensor[
-        IDTYPE, type_of(layout_isects), MutUnsafeUntrackedOrigin
-    ],
-    keys_out: MutTileTensor[
-        KDTYPE, type_of(layout_isects), MutUnsafeUntrackedOrigin
-    ],
-    vals_out: MutTileTensor[
-        IDTYPE, type_of(layout_isects), MutUnsafeUntrackedOrigin
-    ],
-    hist: MutTileTensor[
-        IDTYPE, type_of(layout_cn_flat), MutUnsafeUntrackedOrigin
-    ],
-    n_items: Int32,
-    shift: Int32,
-    n_blocks: Int32,
-):
-    """Place each element at its final position for this digit pass.
-
-    Stability -- which LSD radix requires to be correct at all -- comes from
-    summing three offsets that are all in order: the scanned per-(digit, block)
-    base, this thread's slot within the block's run of that digit, and a
-    running count over the thread's own elements, which it walks in order.
-    """
-    var tid = thread_idx.x
-    var blk = block_idx.x
-    var n = Int(n_items)
-
-    var sh = stack_allocation[IDTYPE, address_space=AddressSpace.shared](
-        layout_radix_sh
-    )
-    comptime for d in range(RADIX):
-        sh[d * RADIX_TPB + tid] = 0
-    barrier()
-
-    var base = blk * RADIX_EPB + tid * RADIX_EPT
-    for e in range(RADIX_EPT):
-        var idx = base + e
-        if idx < n:
-            var dg = Int(
-                (rebind[Scalar[KDTYPE]](keys_in[idx]) >> UInt64(Int(shift)))
-                & UInt64(RADIX - 1)
-            )
-            sh[dg * RADIX_TPB + tid] = (
-                rebind[Scalar[IDTYPE]](sh[dg * RADIX_TPB + tid]) + 1
-            )
-    barrier()
-
-    # Exclusive scan across threads, within each digit row.
-    if tid < RADIX:
-        var run: Int32 = 0
-        for t in range(RADIX_TPB):
-            var c = rebind[Scalar[IDTYPE]](sh[tid * RADIX_TPB + t])
-            sh[tid * RADIX_TPB + t] = run
-            run += c
-    barrier()
-
-    var seen = SIMD[IDTYPE, RADIX](0)
-    for e in range(RADIX_EPT):
-        var idx = base + e
-        if idx < n:
-            var key = rebind[Scalar[KDTYPE]](keys_in[idx])
-            var dg = Int((key >> UInt64(Int(shift))) & UInt64(RADIX - 1))
-            var pos = (
-                Int(rebind[Scalar[IDTYPE]](hist[dg * Int(n_blocks) + blk]))
-                + Int(rebind[Scalar[IDTYPE]](sh[dg * RADIX_TPB + tid]))
-                + Int(seen[dg])
-            )
-            keys_out[pos] = key
-            vals_out[pos] = rebind[Scalar[IDTYPE]](vals_in[idx])
-            seen[dg] += 1
-
-
-def radix_sort_pairs(
-    ctx: DeviceContext,
-    hist: MutTileTensor[IDTYPE, type_of(layout_cn_flat), _],
-    hist_off: MutTileTensor[IDTYPE, type_of(layout_cn_flat), _],
-    block_sums: MutTileTensor[IDTYPE, type_of(layout_blocksums), _],
-    scratch: MutTileTensor[IDTYPE, type_of(layout_one), _],
-    keys_a_buf: DeviceBuffer[KDTYPE],
-    vals_a_buf: DeviceBuffer[IDTYPE],
-    keys_b_buf: DeviceBuffer[KDTYPE],
-    vals_b_buf: DeviceBuffer[IDTYPE],
-    n_isects: Int,
-) raises:
-    """Sort (key, value) pairs ascending by key, leaving the result in `a`.
-
-    Ping-pongs a/b once per digit pass. Only the bits the key can actually
-    use are scanned, so this is RADIX_PASSES passes rather than 64/RADIX_BITS.
-    An odd pass count would strand the result in `b`, so it is copied back --
-    callers always read `a` and never have to track parity.
-    """
-    var keys_a = TileTensor(keys_a_buf, layout_isects)
-    var vals_a = TileTensor(vals_a_buf, layout_isects)
-    var keys_b = TileTensor(keys_b_buf, layout_isects)
-    var vals_b = TileTensor(vals_b_buf, layout_isects)
-
-    var n_blocks = ceildiv(n_isects, RADIX_EPB)
-    var hist_size = RADIX * n_blocks
-    var scan_blocks = ceildiv(hist_size, SCAN_BLOCK)
-    if scan_blocks > SCAN_WIDTH:
-        raise Error("radix: histogram too large for the two-level scan")
-
-    var parity = 0
-    for p in range(RADIX_PASSES):
-        var shift = Int32(p * RADIX_BITS)
-        if parity == 0:
-            ctx.enqueue_function[radix_histogram](
-                keys_a,
-                hist,
-                Int32(n_isects),
-                shift,
-                Int32(n_blocks),
-                grid_dim=n_blocks,
-                block_dim=RADIX_TPB,
-            )
-        else:
-            ctx.enqueue_function[radix_histogram](
-                keys_b,
-                hist,
-                Int32(n_isects),
-                shift,
-                Int32(n_blocks),
-                grid_dim=n_blocks,
-                block_dim=RADIX_TPB,
-            )
-
-        ctx.enqueue_function[scan_block](
-            hist,
-            hist_off,
-            block_sums,
-            Int32(hist_size),
-            grid_dim=scan_blocks,
-            block_dim=SCAN_BLOCK,
-        )
-        ctx.enqueue_function[scan_block_sums](
-            block_sums,
-            scratch,
-            Int32(scan_blocks),
-            grid_dim=1,
-            block_dim=SCAN_WIDTH,
-        )
-        ctx.enqueue_function[add_block_offsets](
-            hist_off,
-            block_sums,
-            Int32(hist_size),
-            grid_dim=scan_blocks,
-            block_dim=SCAN_BLOCK,
-        )
-
-        if parity == 0:
-            ctx.enqueue_function[radix_scatter](
-                keys_a,
-                vals_a,
-                keys_b,
-                vals_b,
-                hist_off,
-                Int32(n_isects),
-                shift,
-                Int32(n_blocks),
-                grid_dim=n_blocks,
-                block_dim=RADIX_TPB,
-            )
-        else:
-            ctx.enqueue_function[radix_scatter](
-                keys_b,
-                vals_b,
-                keys_a,
-                vals_a,
-                hist_off,
-                Int32(n_isects),
-                shift,
-                Int32(n_blocks),
-                grid_dim=n_blocks,
-                block_dim=RADIX_TPB,
-            )
-        parity = 1 - parity
-
-    if parity == 1:
-        ctx.enqueue_copy(dst_buf=keys_a_buf, src_buf=keys_b_buf)
-        ctx.enqueue_copy(dst_buf=vals_a_buf, src_buf=vals_b_buf)
-
-
-def bitonic_step(
-    keys: MutTileTensor[
-        KDTYPE, type_of(layout_isects), MutUnsafeUntrackedOrigin
-    ],
-    vals: MutTileTensor[
-        IDTYPE, type_of(layout_isects), MutUnsafeUntrackedOrigin
-    ],
-    n_pow2: Int32,
-    k: Int32,
-    j: Int32,
-):
-    """One compare-exchange stage of a bitonic sort over `keys`/`vals`."""
-    var i = global_idx.x
-    if i >= Int(n_pow2):
-        return
-    var partner = i ^ Int(j)
-    if partner <= i:
-        return  # let the lower index of each pair do the swap
-
-    var ascending = (i & Int(k)) == 0
-    var ki = rebind[Scalar[KDTYPE]](keys[i])
-    var kp = rebind[Scalar[KDTYPE]](keys[partner])
-    if (ki > kp) == ascending:
-        keys[i] = kp
-        keys[partner] = ki
-        var vi = rebind[Scalar[IDTYPE]](vals[i])
-        vals[i] = rebind[Scalar[IDTYPE]](vals[partner])
-        vals[partner] = vi
+    # Depth is positive here (Z_NEAR clipped), and the bits of positive IEEE
+    # floats order the same way as their values, so they can go straight into
+    # the low half of the key.
+    var depth: Float32 = depths[cid, g]
+    var depth_bits = UInt64(depth.to_bits[DType.uint32]())
+    var first_tile = cid * Int(n_tiles_x) * Int(n_tiles_y)
+    var out = Int(offsets[cid, g])
+    for ty in range(Int(bboxes[cid, g, 1]), Int(bboxes[cid, g, 3])):
+        for tx in range(Int(bboxes[cid, g, 0]), Int(bboxes[cid, g, 2])):
+            var tile = first_tile + ty * Int(n_tiles_x) + tx
+            keys[out] = (UInt64(tile) << 32) | depth_bits
+            ids[out] = Int32(g)
+            out += 1
 
 
 def write_tile_offsets(
-    keys: MutTileTensor[
-        KDTYPE, type_of(layout_isects), MutUnsafeUntrackedOrigin
-    ],
-    tile_offsets: MutTileTensor[
-        IDTYPE, type_of(layout_tiles_flat), MutUnsafeUntrackedOrigin
-    ],
-    n_isects: Int32,
+    keys: ImmTileTensor[KDTYPE, LayoutN, ImmUnsafeUntrackedOrigin],
+    tile_offsets: MutTileTensor[IDTYPE, LayoutN, MutUnsafeUntrackedOrigin],
 ):
     """Mark where each tile's run starts in the sorted intersection list.
 
     Every tile between the previous key's tile and this one is empty, so it
-    gets the same start index -- which makes its [start, end) range empty in
-    the rasterizer. Tiles past the final key keep the `n_isects` fill applied
-    before launch.
+    gets the same start index, which makes its range empty. Entries past the
+    final key keep the intersection count they were filled with before launch.
     """
+    comptime assert keys.flat_rank == 1
+    comptime assert tile_offsets.flat_rank == 1
     var i = global_idx.x
-    if i >= Int(n_isects):
+    if i >= Int(keys.dim[0]()):
         return
-    var cur = Int(rebind[Scalar[KDTYPE]](keys[i]) >> 32)
-    if i == 0:
-        for t in range(0, cur + 1):
-            tile_offsets[t] = 0
-    else:
-        var prev = Int(rebind[Scalar[KDTYPE]](keys[i - 1]) >> 32)
-        if prev != cur:
-            for t in range(prev + 1, cur + 1):
-                tile_offsets[t] = Int32(i)
+    var first = 0 if i == 0 else Int(keys[i - 1] >> 32) + 1
+    for t in range(first, Int(keys[i] >> 32) + 1):
+        tile_offsets[t] = Int32(i)
+
+
+@fieldwise_init
+struct TileBins(Movable):
+    """Depth-sorted gaussians per tile, over all cameras.
+
+    Tile `t = (camera * n_tiles_y + ty) * n_tiles_x + tx` owns the entries
+    `tile_offsets[t]` up to `tile_offsets[t + 1]` of `ids`.
+    """
+
+    var n_isects: Int
+    var n_tiles_x: Int
+    var n_tiles_y: Int
+    var keys: DeviceBuffer[KDTYPE]  # (tile << 32) | float_bits(depth)
+    var ids: DeviceBuffer[IDTYPE]
+    var tile_offsets: DeviceBuffer[IDTYPE]  # one entry per tile, plus the end
+
+
+def bin_gaussians(
+    ctx: DeviceContext,
+    means: ImmTileTensor[DTYPE, LayoutN3, _],
+    quats: ImmTileTensor[DTYPE, LayoutN4, _],
+    scales: ImmTileTensor[DTYPE, LayoutN3, _],
+    opacities: ImmTileTensor[DTYPE, LayoutCN, _],
+    viewmats: ImmTileTensor[DTYPE, LayoutC44, _],
+    ks: ImmTileTensor[DTYPE, LayoutC33, _],
+    image_width: Int,
+    image_height: Int,
+) raises -> TileBins:
+    """List the gaussians touching each tile, front to back.
+
+    Waits for the device once, to learn how many intersections there are.
+    """
+    var n = Int(means.dim[0]())
+    var n_cameras = Int(viewmats.dim[0]())
+    var n_tiles_x = ceildiv(image_width, TILE)
+    var n_tiles_y = ceildiv(image_height, TILE)
+    var n_tiles = n_cameras * n_tiles_x * n_tiles_y
+    if min(n, n_tiles) <= 0:
+        raise Error("bin_gaussians: no gaussians, cameras or pixels")
+    if max(n_cameras * n, n_tiles) >= Int(COUNT_MAX):
+        raise Error("bin_gaussians: gaussians or tiles exceed the int32 range")
+
+    var counts = ctx.enqueue_create_buffer[IDTYPE](n_cameras * n)
+    var offsets = ctx.enqueue_create_buffer[IDTYPE](n_cameras * n)
+    var bboxes = ctx.enqueue_create_buffer[IDTYPE](n_cameras * n * 4)
+    var depths = ctx.enqueue_create_buffer[DTYPE](n_cameras * n)
+    ctx.enqueue_function[project_and_count](
+        means,
+        quats,
+        scales,
+        opacities,
+        viewmats,
+        ks,
+        TileTensor(counts, row_major(n_cameras, n)),
+        TileTensor(bboxes, row_major(n_cameras, n, Idx[4])),
+        TileTensor(depths, row_major(n_cameras, n)),
+        Int32(n_tiles_x),
+        Int32(n_tiles_y),
+        grid_dim=(ceildiv(n, TPB), n_cameras),
+        block_dim=TPB,
+    )
+    var scan = PrefixSum(ctx, n_cameras * n)
+    scan.run(ctx, counts, offsets)
+    var n_isects = scan.total(ctx)
+
+    # An empty view still gets a (one-element, unread) list.
+    var keys = ctx.enqueue_create_buffer[KDTYPE](max(n_isects, 1))
+    var ids = ctx.enqueue_create_buffer[IDTYPE](max(n_isects, 1))
+    var tile_offsets = ctx.enqueue_create_buffer[IDTYPE](n_tiles + 1)
+    tile_offsets.enqueue_fill(Int32(n_isects))
+    if n_isects > 0:
+        ctx.enqueue_function[emit_isects](
+            TileTensor(counts, row_major(n_cameras, n)).as_imm(),
+            TileTensor(offsets, row_major(n_cameras, n)).as_imm(),
+            TileTensor(bboxes, row_major(n_cameras, n, Idx[4])).as_imm(),
+            TileTensor(depths, row_major(n_cameras, n)).as_imm(),
+            TileTensor(keys, row_major(n_isects)),
+            TileTensor(ids, row_major(n_isects)),
+            Int32(n_tiles_x),
+            Int32(n_tiles_y),
+            grid_dim=(ceildiv(n, TPB), n_cameras),
+            block_dim=TPB,
+        )
+        radix_sort_pairs(ctx, keys, ids, key_bits=32 + bit_width(n_tiles - 1))
+        ctx.enqueue_function[write_tile_offsets](
+            TileTensor(keys, row_major(n_isects)).as_imm(),
+            TileTensor(tile_offsets, row_major(n_tiles + 1)),
+            grid_dim=ceildiv(n_isects, TPB),
+            block_dim=TPB,
+        )
+    return TileBins(
+        n_isects=n_isects,
+        n_tiles_x=n_tiles_x,
+        n_tiles_y=n_tiles_y,
+        keys=keys^,
+        ids=ids^,
+        tile_offsets=tile_offsets^,
+    )

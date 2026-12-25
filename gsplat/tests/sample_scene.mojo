@@ -6,7 +6,7 @@ gaussian index, so the file is reproducible, carries no third-party data, and
 lets the caller check the loader against the values that went in.
 """
 
-from std.math import cos, exp, floor, pi, sin, sqrt
+from std.math import cos, floor, pi, sin, sqrt
 
 from gsplat_kernels.vec import Vec3
 

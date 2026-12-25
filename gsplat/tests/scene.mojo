@@ -7,7 +7,7 @@ reproducible.
 
 from std.math import cos, sin, sqrt
 
-from gsplat_kernels.config import CDIM, DTYPE
+from gsplat_kernels.vec import Vec3
 
 comptime GOLDEN_ANGLE: Float32 = 2.399963  # spreads points evenly on a disc
 
@@ -108,3 +108,74 @@ def view_trans(a: Int) -> Float32:
     elif a == 1:
         return -0.05
     return 0.20
+
+
+# ---------------------------------------------------------------------------
+# Flat host arrays in the layouts the pipeline takes.
+# ---------------------------------------------------------------------------
+comptime FOCAL: Float32 = 600.0
+
+
+def view_matrix() -> List[Float32]:
+    """Scene B's pose as a row-major 4x4."""
+    var m: List[Float32] = []
+    for r in range(3):
+        for c in range(3):
+            m.append(view_rot(r, c))
+        m.append(view_trans(r))
+    m.extend([Float32(0.0), 0.0, 0.0, 1.0])
+    return m^
+
+
+def intrinsics(focal: Float32, cx: Float32, cy: Float32) -> List[Float32]:
+    return [focal, 0.0, cx, 0.0, focal, cy, 0.0, 0.0, 1.0]
+
+
+@fieldwise_init
+struct HostScene(Movable):
+    """One camera's worth of gaussian parameters on the host."""
+
+    var means: List[Float32]
+    var quats: List[Float32]
+    var scales: List[Float32]
+    var colors: List[Float32]
+    var opacities: List[Float32]
+
+    def __init__(out self):
+        self.means = []
+        self.quats = []
+        self.scales = []
+        self.colors = []
+        self.opacities = []
+
+    def add_spread(mut self, g: Int, n_total: Int):
+        """Append gaussian `g` of scene B."""
+        var qn = spread_quat_norm(g)
+        for a in range(3):
+            self.means.append(spread_mean(g, a, n_total))
+            self.scales.append(spread_scale(g, a))
+            self.colors.append(gauss_color(g, a))
+        for a in range(4):
+            self.quats.append(spread_quat(g, a) / qn)
+        self.opacities.append(spread_opacity(g))
+
+    def add_isotropic(
+        mut self,
+        mean: Vec3,
+        scale: Float32,
+        opacity: Float32,
+        color: Vec3,
+    ):
+        for a in range(3):
+            self.means.append(mean[a])
+            self.scales.append(scale)
+            self.colors.append(color[a])
+        self.quats.extend([Float32(0.0), 0.0, 0.0, 1.0])
+        self.opacities.append(opacity)
+
+
+def spread_scene(n: Int) -> HostScene:
+    var scene = HostScene()
+    for g in range(n):
+        scene.add_spread(g, n)
+    return scene^

@@ -11,25 +11,18 @@ This test drives the kernel directly with degree-3 coefficients and checks:
      the colours, which a constant-colour implementation would not do
 """
 
-from std.math import ceildiv, pi, sqrt
+from std.math import pi, sqrt
 from std.sys import has_accelerator
-from max.gpu.host import DeviceContext
-from layout import TileTensor
+from std.testing import assert_raises
+from max.gpu.host import DeviceBuffer, DeviceContext
+from layout import Idx, TileTensor, row_major
 
-from gsplat_kernels.config import (
-    C,
-    CDIM,
-    DTYPE,
-    N_MAX,
-    SH_COEFFS,
-    layout_cn_cdim,
-    layout_n3,
-    layout_sh,
-    layout_viewmats,
-)
+from device_scene import upload
+from gsplat_kernels.config import CDIM, DTYPE
 from gsplat_kernels.spherical_harmonics import compute_colors_from_sh
 from scene import rnd
 
+comptime SH_COEFFS = 16  # degree 3
 comptime N_SH_TEST = 512
 comptime TOL: Float32 = 1e-5
 
@@ -121,150 +114,97 @@ def compare(
     return worst
 
 
+def look_from(x: Float32, y: Float32, z: Float32) -> List[Float32]:
+    """A world -> camera matrix with no rotation, so x_cam = x_world - eye."""
+    # fmt: off
+    return [
+        1.0, 0.0, 0.0, -x,
+        0.0, 1.0, 0.0, -y,
+        0.0, 0.0, 1.0, -z,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+    # fmt: on
+
+
+def device_colors(
+    ctx: DeviceContext,
+    sh: DeviceBuffer[DTYPE],
+    means: DeviceBuffer[DTYPE],
+    view: List[Float32],
+    n: Int,
+    n_coeffs: Int,
+    degree: Int,
+) raises -> List[Float32]:
+    var view_buf = upload(ctx, view)
+    var colors = ctx.enqueue_create_buffer[DTYPE](n * CDIM)
+    compute_colors_from_sh(
+        ctx,
+        TileTensor(sh, row_major(n, n_coeffs, Idx[3])),
+        TileTensor(means, row_major(n, Idx[3])),
+        TileTensor(view_buf, row_major(1, Idx[4], Idx[4])),
+        TileTensor(colors, row_major(1, n, Idx[3])),
+        degree,
+    )
+    var out: List[Float32] = []
+    with colors.map_to_host() as host:
+        for i in range(n * CDIM):
+            out.append(host[i])
+    return out^
+
+
 def main() raises:
     comptime assert has_accelerator(), "requires a GPU"
-    var n = N_SH_TEST
+    comptime n = N_SH_TEST
     var ctx = DeviceContext()
 
-    var sh_buf = ctx.enqueue_create_buffer[DTYPE](N_MAX * SH_COEFFS * 3)
-    var means_buf = ctx.enqueue_create_buffer[DTYPE](N_MAX * 3)
-    var view_buf = ctx.enqueue_create_buffer[DTYPE](C * 16)
-    var colors_buf = ctx.enqueue_create_buffer[DTYPE](C * N_MAX * CDIM)
-
-    var sh_h = ctx.enqueue_create_host_buffer[DTYPE](N_MAX * SH_COEFFS * 3)
-    var means_h = ctx.enqueue_create_host_buffer[DTYPE](N_MAX * 3)
-    var view_h = ctx.enqueue_create_host_buffer[DTYPE](C * 16)
-    ctx.synchronize()
-
     # deterministic coefficients and positions
-    var sh_ref = List[Float32]()
+    var sh_ref: List[Float32] = []
+    var means_ref: List[Float32] = []
     for g in range(n):
         for i in range(SH_COEFFS):
-            comptime for ch in range(3):
-                var v = 2.0 * rnd(g * SH_COEFFS + i, 100 + ch) - 1.0
-                sh_h[(g * SH_COEFFS + i) * 3 + ch] = v
-                sh_ref.append(v)
-        means_h[g * 3 + 0] = 4.0 * rnd(g, 7) - 2.0
-        means_h[g * 3 + 1] = 4.0 * rnd(g, 8) - 2.0
-        means_h[g * 3 + 2] = 2.0 + 3.0 * rnd(g, 9)
-
-    var eye_x: Float32 = 0.4
-    var eye_y: Float32 = -0.3
-    var eye_z: Float32 = -1.5
-
-    var means_ref = List[Float32]()
-    for g in range(n * 3):
-        means_ref.append(means_h[g])
-
-    # identity rotation, so world -> camera is just x_c = x_w - eye
-    for c in range(C):
-        for e in range(16):
-            view_h[c * 16 + e] = 0.0
-        view_h[c * 16 + 0] = 1.0
-        view_h[c * 16 + 5] = 1.0
-        view_h[c * 16 + 10] = 1.0
-        view_h[c * 16 + 15] = 1.0
-        view_h[c * 16 + 3] = -eye_x
-        view_h[c * 16 + 7] = -eye_y
-        view_h[c * 16 + 11] = -eye_z
-
-    ctx.enqueue_copy(dst_buf=sh_buf, src_buf=sh_h)
-    ctx.enqueue_copy(dst_buf=means_buf, src_buf=means_h)
-    ctx.enqueue_copy(dst_buf=view_buf, src_buf=view_h)
-
-    var sh = TileTensor(sh_buf, layout_sh)
-    var means = TileTensor(means_buf, layout_n3)
-    var viewmats = TileTensor(view_buf, layout_viewmats)
-    var colors = TileTensor(colors_buf, layout_cn_cdim)
-
-    comptime TPB = 256
-    var blocks = ceildiv(n, TPB)
+            for ch in range(3):
+                sh_ref.append(2.0 * rnd(g * SH_COEFFS + i, 100 + ch) - 1.0)
+        means_ref.append(4.0 * rnd(g, 7) - 2.0)
+        means_ref.append(4.0 * rnd(g, 8) - 2.0)
+        means_ref.append(2.0 + 3.0 * rnd(g, 9))
+    var sh = upload(ctx, sh_ref)
+    var means = upload(ctx, means_ref)
+    var first = look_from(0.4, -0.3, -1.5)
 
     # ---- 1. degree 0 must be exactly the constant-colour path ----
-    ctx.enqueue_function[compute_colors_from_sh](
-        sh,
-        means,
-        viewmats,
-        colors,
-        Int32(n),
-        Int32(0),
-        grid_dim=(blocks, C),
-        block_dim=TPB,
-    )
-    ctx.synchronize()
-    var got0 = List[Float32]()
-    with colors_buf.map_to_host() as h:
-        for i in range(n * CDIM):
-            got0.append(h[i])
-    var w0 = compare(got0, sh_ref, means_ref, n, 0, eye_x, eye_y, eye_z)
+    var got0 = device_colors(ctx, sh, means, first, n, SH_COEFFS, 0)
+    var w0 = compare(got0, sh_ref, means_ref, n, 0, 0.4, -0.3, -1.5)
     var c0const = 0.5 * sqrt(1.0 / Float32(pi))
     var worst_const: Float32 = 0.0
     for g in range(n):
-        comptime for ch in range(CDIM):
-            var want = c0const * sh_ref[g * SH_COEFFS * 3 + ch] + 0.5
-            if want < 0.0:
-                want = 0.0
-            var d = abs(got0[g * CDIM + ch] - want)
-            if d > worst_const:
-                worst_const = d
+        for ch in range(CDIM):
+            var want = max(c0const * _shk(sh_ref, g, 0, ch) + 0.5, 0.0)
+            worst_const = max(worst_const, abs(got0[g * CDIM + ch] - want))
     print("degree 0 vs reference        : max err", w0)
     print("degree 0 vs C0*c0+0.5        : max err", worst_const)
 
     # ---- 2. degree 3 against the closed-form host basis ----
-    ctx.enqueue_function[compute_colors_from_sh](
-        sh,
-        means,
-        viewmats,
-        colors,
-        Int32(n),
-        Int32(3),
-        grid_dim=(blocks, C),
-        block_dim=TPB,
-    )
-    ctx.synchronize()
-    var got3 = List[Float32]()
-    with colors_buf.map_to_host() as h:
-        for i in range(n * CDIM):
-            got3.append(h[i])
-    var w3 = compare(got3, sh_ref, means_ref, n, 3, eye_x, eye_y, eye_z)
+    var got3 = device_colors(ctx, sh, means, first, n, SH_COEFFS, 3)
+    var w3 = compare(got3, sh_ref, means_ref, n, 3, 0.4, -0.3, -1.5)
     print("degree 3 vs closed-form basis: max err", w3)
 
     # ---- 3. a different viewpoint must give different colours ----
-    var ex2: Float32 = -2.0
-    var ey2: Float32 = 1.5
-    var ez2: Float32 = -4.0
-    for c in range(C):
-        view_h[c * 16 + 3] = -ex2
-        view_h[c * 16 + 7] = -ey2
-        view_h[c * 16 + 11] = -ez2
-    ctx.enqueue_copy(dst_buf=view_buf, src_buf=view_h)
-    ctx.enqueue_function[compute_colors_from_sh](
-        sh,
-        means,
-        viewmats,
-        colors,
-        Int32(n),
-        Int32(3),
-        grid_dim=(blocks, C),
-        block_dim=TPB,
-    )
-    ctx.synchronize()
-    var got3b = List[Float32]()
-    with colors_buf.map_to_host() as h:
-        for i in range(n * CDIM):
-            got3b.append(h[i])
-    var w3b = compare(got3b, sh_ref, means_ref, n, 3, ex2, ey2, ez2)
+    var second = look_from(-2.0, 1.5, -4.0)
+    var got3b = device_colors(ctx, sh, means, second, n, SH_COEFFS, 3)
+    var w3b = compare(got3b, sh_ref, means_ref, n, 3, -2.0, 1.5, -4.0)
     var moved: Float32 = 0.0
     for i in range(n * CDIM):
-        var d = abs(got3b[i] - got3[i])
-        if d > moved:
-            moved = d
+        moved = max(moved, abs(got3b[i] - got3[i]))
     print("degree 3 from a second view  : max err", w3b)
     print(
         "colour change between views  :",
         moved,
         "(0 would mean view-independent)",
     )
+
+    # ---- 4. a degree the coefficients cannot supply is refused ----
+    with assert_raises(contains="too few coefficients"):
+        _ = device_colors(ctx, sh, means, first, n, 4, 2)
 
     if (
         w0 <= TOL

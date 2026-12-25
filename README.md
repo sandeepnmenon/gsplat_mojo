@@ -42,10 +42,13 @@ load PLY -> spherical harmonics -> project and count -> prefix sum
 | `gsplat/gsplat_kernels/` | The Mojo package: loader, binning, sort, rasterizer |
 | `gsplat/tests/` | Self-checking programs, one per stage |
 
-Current limits: 1024x768 output, one camera, at most 400,000 gaussians. Pixels
-are shaded by ray/gaussian intersection rather than the usual 2D (EWA)
-projection, so images do not exactly match other 3DGS renderers. The first
-roadmap item removes all of these.
+`render()` in `gsplat_kernels/render.mojo` is the entry point. It takes any
+image size and any number of gaussians and cameras, up to GPU memory and 2^31
+gaussian-tile intersections.
+
+Current limit: pixels are shaded by ray/gaussian intersection rather than the
+usual 2D (EWA) projection, so images do not exactly match other 3DGS renderers.
+That is next on the roadmap.
 
 ## Checks
 
@@ -54,7 +57,9 @@ on a mismatch. Run from `gsplat/`:
 
 ```bash
 pixi run forward      # rasterizer: closed form, scalar reference, real binning
-pixi run intersect    # binning and radix sort: serial reference, bitonic sort
+pixi run intersect    # binning and depth order: serial reference
+pixi run primitives   # prefix sum and radix sort: serial host versions
+pixi run sizes        # image size, camera count, 1.5M gaussians
 pixi run sh           # spherical harmonics: closed-form basis
 pixi run render-ply   # PLY loader, and a float64 reference on 4,096 pixels
 pixi run mojo format gsplat_kernels tests

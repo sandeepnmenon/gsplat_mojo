@@ -8,8 +8,10 @@ version = "0.1.0a0"
 [tasks]
 forward = "mojo run -I . -I tests tests/forward_test.mojo"
 intersect = "mojo run -I . -I tests tests/intersect_test.mojo"
+primitives = "mojo run -I . -I tests tests/primitives_test.mojo"
 render-ply = "mojo run -I . -I tests tests/render_ply.mojo"
 sh = "mojo run -I . -I tests tests/sh_test.mojo"
+sizes = "mojo run -I . -I tests tests/sizes_test.mojo"
 
 [dependencies]
 max-core = "==27.1.0.dev2026122405"

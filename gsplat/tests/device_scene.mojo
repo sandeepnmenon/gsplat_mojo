@@ -1,0 +1,182 @@
+"""A scene on the device, and rendered images on the host, for the tests."""
+
+from std.math import ceildiv
+from max.gpu.host import DeviceBuffer, DeviceContext
+from layout import Idx, TileTensor, row_major
+
+from gsplat_kernels.config import CDIM, DTYPE, IDTYPE, TILE
+from gsplat_kernels.intersect import TileBins, bin_gaussians
+from gsplat_kernels.rasterize import rasterize
+from gsplat_kernels.render import render
+
+comptime GUARD = 256  # values past each output that must stay untouched
+comptime UNWRITTEN: Float32 = -1.0  # no kernel produces a negative value
+
+
+def upload[
+    dtype: DType
+](ctx: DeviceContext, values: List[Scalar[dtype]]) raises -> DeviceBuffer[
+    dtype
+]:
+    var buf = ctx.enqueue_create_buffer[dtype](len(values))
+    with buf.map_to_host() as host:
+        for i in range(len(values)):
+            host[i] = values[i]
+    return buf^
+
+
+@fieldwise_init
+struct Image(Movable):
+    """Host copy of a render: [C, H, W, 3] colours and [C, H, W] alphas."""
+
+    var width: Int
+    var height: Int
+    var colors: List[Float32]
+    var alphas: List[Float32]
+
+    def __init__(
+        out self,
+        width: Int,
+        height: Int,
+        n_cameras: Int,
+        colors: DeviceBuffer[DTYPE],
+        alphas: DeviceBuffer[DTYPE],
+    ) raises:
+        """Copy a render back, checking it filled exactly its own pixels."""
+        self.width = width
+        self.height = height
+        var n_pixels = n_cameras * height * width
+        self.colors = _read_output(colors, n_pixels * CDIM)
+        self.alphas = _read_output(alphas, n_pixels)
+
+
+def _read_output(buf: DeviceBuffer[DTYPE], size: Int) raises -> List[Float32]:
+    var values = List[Float32](capacity=size)
+    with buf.map_to_host() as host:
+        for i in range(size):
+            if host[i] == UNWRITTEN:
+                raise Error(t"output value {i} was never written")
+            values.append(host[i])
+        for i in range(size, len(buf)):
+            if host[i] != UNWRITTEN:
+                raise Error(t"wrote past the end of the output, at {i}")
+    return values^
+
+
+struct DeviceScene(Movable):
+    var n: Int
+    var n_cameras: Int
+    var means: DeviceBuffer[DTYPE]
+    var quats: DeviceBuffer[DTYPE]
+    var scales: DeviceBuffer[DTYPE]
+    var colors: DeviceBuffer[DTYPE]
+    var opacities: DeviceBuffer[DTYPE]
+    var viewmats: DeviceBuffer[DTYPE]
+    var ks: DeviceBuffer[DTYPE]
+
+    def __init__(
+        out self,
+        ctx: DeviceContext,
+        means: List[Float32],
+        quats: List[Float32],
+        scales: List[Float32],
+        colors: List[Float32],  # [C, N, 3]
+        opacities: List[Float32],  # [C, N]
+        viewmats: List[Float32],  # [C, 4, 4]
+        ks: List[Float32],  # [C, 3, 3]
+    ) raises:
+        self.n = len(means) // 3
+        self.n_cameras = len(viewmats) // 16
+        self.means = upload(ctx, means)
+        self.quats = upload(ctx, quats)
+        self.scales = upload(ctx, scales)
+        self.colors = upload(ctx, colors)
+        self.opacities = upload(ctx, opacities)
+        self.viewmats = upload(ctx, viewmats)
+        self.ks = upload(ctx, ks)
+
+    def bin(
+        self, ctx: DeviceContext, width: Int, height: Int
+    ) raises -> TileBins:
+        return bin_gaussians(
+            ctx,
+            TileTensor(self.means, row_major(self.n, Idx[3])),
+            TileTensor(self.quats, row_major(self.n, Idx[4])),
+            TileTensor(self.scales, row_major(self.n, Idx[3])),
+            TileTensor(self.opacities, row_major(self.n_cameras, self.n)),
+            TileTensor(
+                self.viewmats, row_major(self.n_cameras, Idx[4], Idx[4])
+            ),
+            TileTensor(self.ks, row_major(self.n_cameras, Idx[3], Idx[3])),
+            width,
+            height,
+        )
+
+    def _outputs(
+        self, ctx: DeviceContext, n_pixels: Int
+    ) raises -> Tuple[DeviceBuffer[DTYPE], DeviceBuffer[DTYPE]]:
+        var colors = ctx.enqueue_create_buffer[DTYPE](n_pixels * CDIM + GUARD)
+        var alphas = ctx.enqueue_create_buffer[DTYPE](n_pixels + GUARD)
+        colors.enqueue_fill(UNWRITTEN)
+        alphas.enqueue_fill(UNWRITTEN)
+        return (colors^, alphas^)
+
+    def render(
+        self, ctx: DeviceContext, width: Int, height: Int
+    ) raises -> Image:
+        """The library entry point, end to end."""
+        var c = self.n_cameras
+        var colors, alphas = self._outputs(ctx, c * height * width)
+        render(
+            ctx,
+            TileTensor(self.means, row_major(self.n, Idx[3])),
+            TileTensor(self.quats, row_major(self.n, Idx[4])),
+            TileTensor(self.scales, row_major(self.n, Idx[3])),
+            TileTensor(self.colors, row_major(c, self.n, Idx[3])),
+            TileTensor(self.opacities, row_major(c, self.n)),
+            TileTensor(self.viewmats, row_major(c, Idx[4], Idx[4])),
+            TileTensor(self.ks, row_major(c, Idx[3], Idx[3])),
+            TileTensor(colors, row_major(c, height, width, Idx[CDIM])),
+            TileTensor(alphas, row_major(c, height, width)),
+        )
+        ctx.synchronize()
+        return Image(width, height, c, colors, alphas)
+
+    def rasterize(
+        self,
+        ctx: DeviceContext,
+        width: Int,
+        height: Int,
+        backgrounds: List[Float32],  # [C, 3]
+        masks: List[Int32],  # [C, TY, TX]
+        tile_offsets: DeviceBuffer[IDTYPE],
+        ids: DeviceBuffer[IDTYPE],
+    ) raises -> Image:
+        """The rasterizer alone, on tile lists supplied by the caller."""
+        var c = self.n_cameras
+        var colors, alphas = self._outputs(ctx, c * height * width)
+        var last_ids = ctx.enqueue_create_buffer[IDTYPE](c * height * width)
+        var bg_buf = upload(ctx, backgrounds)
+        var mask_buf = upload(ctx, masks)
+        rasterize(
+            ctx,
+            TileTensor(self.means, row_major(self.n, Idx[3])),
+            TileTensor(self.quats, row_major(self.n, Idx[4])),
+            TileTensor(self.scales, row_major(self.n, Idx[3])),
+            TileTensor(self.colors, row_major(c, self.n, Idx[3])),
+            TileTensor(self.opacities, row_major(c, self.n)),
+            TileTensor(self.viewmats, row_major(c, Idx[4], Idx[4])),
+            TileTensor(self.ks, row_major(c, Idx[3], Idx[3])),
+            TileTensor(bg_buf, row_major(c, Idx[CDIM])),
+            TileTensor(
+                mask_buf,
+                row_major(c, ceildiv(height, TILE), ceildiv(width, TILE)),
+            ),
+            TileTensor(tile_offsets, row_major(len(tile_offsets))),
+            TileTensor(ids, row_major(len(ids))),
+            TileTensor(colors, row_major(c, height, width, Idx[CDIM])),
+            TileTensor(alphas, row_major(c, height, width)),
+            TileTensor(last_ids, row_major(c, height, width)),
+        )
+        ctx.synchronize()
+        return Image(width, height, c, colors, alphas)

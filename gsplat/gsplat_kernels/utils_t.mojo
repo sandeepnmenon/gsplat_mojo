@@ -7,9 +7,10 @@ Quaternion layout is `(x, y, z, w)` -- the vector part in lanes 0..2 and the
 scalar part in lane 3.
 """
 
-from gsplat_kernels.vec import Vec3, Vec4
+from layout import ImmTileTensor
 
-comptime DTYPE = DType.float32
+from gsplat_kernels.config import DTYPE, LayoutC44
+from gsplat_kernels.vec import Vec3, Vec4
 
 
 @fieldwise_init
@@ -99,3 +100,31 @@ def matmul3x3(mat1: Mat3, mat2: Mat3) -> Mat3:
                 + mat1[r, 2] * mat2[2, c]
             )
     return mat
+
+
+@fieldwise_init
+struct SE3(Copyable, ImplicitlyCopyable, Movable):
+    """A world -> camera pose: x_cam = rotation * x_world + translation."""
+
+    var rotation: Mat3
+    var translation: Vec3
+
+    def camera_center(self) -> Vec3:
+        """The camera position in world space."""
+        return -(transpose(self.rotation) * self.translation)
+
+
+def load_pose(viewmats: ImmTileTensor[DTYPE, LayoutC44, _], camera: Int) -> SE3:
+    comptime assert viewmats.flat_rank == 3
+    var rotation = Mat3()
+    comptime for r in range(3):
+        comptime for c in range(3):
+            rotation[r, c] = viewmats[camera, r, c]
+    return SE3(
+        rotation,
+        Vec3(
+            viewmats[camera, 0, 3],
+            viewmats[camera, 1, 3],
+            viewmats[camera, 2, 3],
+        ),
+    )

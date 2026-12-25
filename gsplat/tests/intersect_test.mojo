@@ -1,87 +1,54 @@
 """Exact verification of the tile-intersection and depth-sort stage.
 
-Runs the full device pipeline on the shared spread scene, then rebuilds the
-expected result serially on the host and compares:
+Bins the spread scene on the device, then rebuilds the expected result
+serially on the host and compares:
 
   * total intersection count
-  * `tile_offsets` for all C*N_TILES tiles, entry by entry
-  * the *set* of gaussians listed for every tile (as a bitmask, so a
-    duplicated or dropped id is caught)
-  * that depths are non-decreasing inside each tile's run, and tile ids are
-    non-decreasing across the whole list -- i.e. the sort actually sorted
+  * `tile_offsets` for every tile, entry by entry
+  * the gaussians listed for every tile: each belongs there, none repeats, and
+    the count is right, so none is missing
+  * that depths are non-decreasing inside each tile's run, and that every key
+    carries its own tile
 
 The host side recomputes the tile footprint independently of the device
-kernel, but does reuse `Mat3`/`quat_to_rotmat` for the covariance, since the
-rasterizer's phase-2 check already pins those against a scalar reference.
-What is being checked here is the binning, scan, emit, sort and run-boundary
-logic, which is where the parallelism lives.
+kernel, but does reuse `Mat3`/`quat_to_rotmat` for the covariance, since
+`forward_test` already pins those against a scalar reference. What is being
+checked here is the binning, scan, emit, sort and run-boundary logic, which is
+where the parallelism lives.
 """
 
 from std.math import ceildiv, log, sqrt
 from std.sys import has_accelerator
 from max.gpu.host import DeviceContext
-from layout import TileTensor
 
-from gsplat_kernels.config import (
-    C,
-    CX,
-    CY,
-    DTYPE,
-    FOCAL,
-    IDTYPE,
-    KDTYPE,
-    MAX_ISECTS,
-    MIN_ALPHA,
-    N_ISECT_TEST,
-    N_MAX,
-    N_TILES,
-    RADIX,
-    RADIX_EPB,
-    RADIX_PASSES,
-    N_TILES_X,
-    N_TILES_Y,
-    SCAN_BLOCK,
-    SCAN_NUM_BLOCKS,
-    SCAN_WIDTH,
-    TILE,
-    Z_NEAR,
-    layout_blocksums,
-    layout_cn,
-    layout_cn4,
-    layout_cn_flat,
-    layout_cn_f,
-    layout_cn_i,
-    layout_intrinsics,
-    layout_isects,
-    layout_n3,
-    layout_n4,
-    layout_one,
-    layout_tiles_flat,
-    layout_viewmats,
-)
-from gsplat_kernels.intersect import (
-    KEY_MAX,
-    SPLAT_DILATION,
-    add_block_offsets,
-    bitonic_step,
-    emit_isects,
-    project_and_count,
-    radix_sort_pairs,
-    scan_block,
-    scan_block_sums,
-    write_tile_offsets,
-)
+from device_scene import DeviceScene
+from gsplat_kernels.config import MIN_ALPHA, TILE, Z_NEAR
+from gsplat_kernels.intersect import SPLAT_DILATION
+from gsplat_kernels.utils_t import Mat3, matmul3x3, quat_to_rotmat, transpose
+from gsplat_kernels.vec import Vec3, Vec4
 from scene import (
+    FOCAL,
+    intrinsics,
     spread_mean,
     spread_opacity,
     spread_quat,
     spread_quat_norm,
     spread_scale,
+    spread_scene,
+    view_matrix,
     view_rot,
     view_trans,
 )
-from gsplat_kernels.utils_t import Mat3, matmul3x3, quat_to_rotmat, transpose
-from gsplat_kernels.vec import Vec3, Vec4
+
+# Enough gaussians that the sort spans several radix blocks.
+comptime N_GAUSS = 160
+comptime WIDTH = 1024
+comptime HEIGHT = 768
+comptime CX = Float32(WIDTH) * 0.5 + 0.5
+comptime CY = Float32(HEIGHT) * 0.5 + 0.5
+comptime N_TILES_X = ceildiv(WIDTH, TILE)
+comptime N_TILES_Y = ceildiv(HEIGHT, TILE)
+comptime N_TILES = N_TILES_X * N_TILES_Y
 
 
 def ref_bbox(g: Int, n_total: Int) -> Tuple[Int, Int, Int, Int, Float32]:
@@ -103,7 +70,7 @@ def ref_bbox(g: Int, n_total: Int) -> Tuple[Int, Int, Int, Int, Float32]:
         return (0, 0, 0, 0, Float32(0.0))
 
     var opacity = spread_opacity(g)
-    var ratio = opacity / Float32(MIN_ALPHA)
+    var ratio = opacity / MIN_ALPHA
     if ratio <= 1.0:
         return (0, 0, 0, 0, Float32(0.0))
     var kappa = sqrt(2.0 * log(ratio))
@@ -168,349 +135,79 @@ def ref_bbox(g: Int, n_total: Int) -> Tuple[Int, Int, Int, Int, Float32]:
 
 def main() raises:
     comptime assert has_accelerator(), "requires a GPU"
-    comptime assert (
-        C * N_MAX <= SCAN_BLOCK * SCAN_WIDTH
-    ), "two-level scan cannot cover C*N_MAX"
-
-    var n_gauss = N_ISECT_TEST
     var ctx = DeviceContext()
-
-    var means_buf = ctx.enqueue_create_buffer[DTYPE](N_MAX * 3)
-    var scales_buf = ctx.enqueue_create_buffer[DTYPE](N_MAX * 3)
-    var quats_buf = ctx.enqueue_create_buffer[DTYPE](N_MAX * 4)
-    var opac_buf = ctx.enqueue_create_buffer[DTYPE](C * N_MAX)
-    var view_buf = ctx.enqueue_create_buffer[DTYPE](C * 16)
-    var ks_buf = ctx.enqueue_create_buffer[DTYPE](C * 9)
-    var blocksum_buf = ctx.enqueue_create_buffer[IDTYPE](SCAN_NUM_BLOCKS)
-    var counts_buf = ctx.enqueue_create_buffer[IDTYPE](C * N_MAX)
-    var offsets_buf = ctx.enqueue_create_buffer[IDTYPE](C * N_MAX)
-    var bbox_buf = ctx.enqueue_create_buffer[IDTYPE](C * N_MAX * 4)
-    var depth_buf = ctx.enqueue_create_buffer[DTYPE](C * N_MAX)
-    var total_buf = ctx.enqueue_create_buffer[IDTYPE](1)
-    var tileoff_buf = ctx.enqueue_create_buffer[IDTYPE](C * N_TILES)
-
-    var means_h = ctx.enqueue_create_host_buffer[DTYPE](N_MAX * 3)
-    var scales_h = ctx.enqueue_create_host_buffer[DTYPE](N_MAX * 3)
-    var quats_h = ctx.enqueue_create_host_buffer[DTYPE](N_MAX * 4)
-    var opac_h = ctx.enqueue_create_host_buffer[DTYPE](C * N_MAX)
-    var view_h = ctx.enqueue_create_host_buffer[DTYPE](C * 16)
-    var ks_h = ctx.enqueue_create_host_buffer[DTYPE](C * 9)
-    var total_h = ctx.enqueue_create_host_buffer[IDTYPE](1)
-    ctx.synchronize()
-
-    for g in range(n_gauss):
-        var qn = spread_quat_norm(g)
-        comptime for a in range(3):
-            means_h[g * 3 + a] = spread_mean(g, a, n_gauss)
-            scales_h[g * 3 + a] = spread_scale(g, a)
-        comptime for a in range(4):
-            quats_h[g * 4 + a] = spread_quat(g, a) / qn
-    for c in range(C):
-        for g in range(n_gauss):
-            opac_h[c * N_MAX + g] = spread_opacity(g)
-        for e in range(16):
-            view_h[c * 16 + e] = 0.0
-        comptime for r in range(3):
-            comptime for cc in range(3):
-                view_h[c * 16 + r * 4 + cc] = view_rot(r, cc)
-        view_h[c * 16 + 3] = view_trans(0)
-        view_h[c * 16 + 7] = view_trans(1)
-        view_h[c * 16 + 11] = view_trans(2)
-        view_h[c * 16 + 15] = 1.0
-        for e in range(9):
-            ks_h[c * 9 + e] = 0.0
-        ks_h[c * 9 + 0] = FOCAL
-        ks_h[c * 9 + 4] = FOCAL
-        ks_h[c * 9 + 2] = CX
-        ks_h[c * 9 + 5] = CY
-        ks_h[c * 9 + 8] = 1.0
-
-    ctx.enqueue_copy(dst_buf=means_buf, src_buf=means_h)
-    ctx.enqueue_copy(dst_buf=scales_buf, src_buf=scales_h)
-    ctx.enqueue_copy(dst_buf=quats_buf, src_buf=quats_h)
-    ctx.enqueue_copy(dst_buf=opac_buf, src_buf=opac_h)
-    ctx.enqueue_copy(dst_buf=view_buf, src_buf=view_h)
-    ctx.enqueue_copy(dst_buf=ks_buf, src_buf=ks_h)
-    counts_buf.enqueue_fill(0)  # the scan covers the whole capacity
-
-    var means = TileTensor(means_buf, layout_n3)
-    var scales = TileTensor(scales_buf, layout_n3)
-    var quats = TileTensor(quats_buf, layout_n4)
-    var opacities = TileTensor(opac_buf, layout_cn)
-    var viewmats = TileTensor(view_buf, layout_viewmats)
-    var ks = TileTensor(ks_buf, layout_intrinsics)
-    var counts = TileTensor(counts_buf, layout_cn_i)
-    var offsets = TileTensor(offsets_buf, layout_cn_i)
-    var bboxes = TileTensor(bbox_buf, layout_cn4)
-    var depths = TileTensor(depth_buf, layout_cn_f)
-    var total = TileTensor(total_buf, layout_one)
-    var counts_flat = TileTensor(counts_buf, layout_cn_flat)
-    var offsets_flat = TileTensor(offsets_buf, layout_cn_flat)
-    var block_sums = TileTensor(blocksum_buf, layout_blocksums)
-    var tile_offsets = TileTensor(tileoff_buf, layout_tiles_flat)
-
-    comptime TPB = 256
-    var gblocks = ceildiv(n_gauss, TPB)
-
-    ctx.enqueue_function[project_and_count](
-        means,
-        scales,
-        quats,
-        opacities,
-        viewmats,
-        ks,
-        counts,
-        bboxes,
-        depths,
-        Int32(n_gauss),
-        Int32(N_TILES_X),
-        Int32(N_TILES_Y),
-        Int32(TILE),
-        grid_dim=(gblocks, C),
-        block_dim=TPB,
-    )
-    ctx.enqueue_function[scan_block](
-        counts_flat,
-        offsets_flat,
-        block_sums,
-        Int32(C * N_MAX),
-        grid_dim=SCAN_NUM_BLOCKS,
-        block_dim=SCAN_BLOCK,
-    )
-    ctx.enqueue_function[scan_block_sums](
-        block_sums,
-        total,
-        Int32(SCAN_NUM_BLOCKS),
-        grid_dim=1,
-        block_dim=SCAN_WIDTH,
-    )
-    ctx.enqueue_function[add_block_offsets](
-        offsets_flat,
-        block_sums,
-        Int32(C * N_MAX),
-        grid_dim=SCAN_NUM_BLOCKS,
-        block_dim=SCAN_BLOCK,
-    )
-    ctx.enqueue_copy(dst_buf=total_h, src_buf=total_buf)
-    ctx.synchronize()
-
-    var n_isects = Int(total_h[0])
-    print("intersections:", n_isects, "of a", MAX_ISECTS, "bound")
-    if n_isects <= 0 or n_isects > MAX_ISECTS:
-        raise Error("implausible intersection count")
-
-    var n_pow2 = 1
-    while n_pow2 < n_isects:
-        n_pow2 *= 2
-
-    # Radix works on exactly n elements; the bitonic cross-check needs a
-    # power-of-two span, so allocate to that and let the tail stay KEY_MAX.
-    var keys_buf = ctx.enqueue_create_buffer[KDTYPE](n_pow2)
-    var vals_buf = ctx.enqueue_create_buffer[IDTYPE](n_pow2)
-    var keys_alt_buf = ctx.enqueue_create_buffer[KDTYPE](n_pow2)
-    var vals_alt_buf = ctx.enqueue_create_buffer[IDTYPE](n_pow2)
-    var keys_bit_buf = ctx.enqueue_create_buffer[KDTYPE](n_pow2)
-    var vals_bit_buf = ctx.enqueue_create_buffer[IDTYPE](n_pow2)
-    keys_buf.enqueue_fill(KEY_MAX)
-    keys_alt_buf.enqueue_fill(KEY_MAX)
-    keys_bit_buf.enqueue_fill(KEY_MAX)
-    vals_buf.enqueue_fill(-1)
-    vals_alt_buf.enqueue_fill(-1)
-    vals_bit_buf.enqueue_fill(-1)
-
-    var n_rblocks = ceildiv(n_isects, RADIX_EPB)
-    var hist_size = RADIX * n_rblocks
-    var hist_buf = ctx.enqueue_create_buffer[IDTYPE](hist_size)
-    var histoff_buf = ctx.enqueue_create_buffer[IDTYPE](hist_size)
-    var scratch_buf = ctx.enqueue_create_buffer[IDTYPE](1)
-
-    var keys = TileTensor(keys_buf, layout_isects)
-    var vals = TileTensor(vals_buf, layout_isects)
-    var keys_bit = TileTensor(keys_bit_buf, layout_isects)
-    var vals_bit = TileTensor(vals_bit_buf, layout_isects)
-    var hist = TileTensor(hist_buf, layout_cn_flat)
-    var hist_off = TileTensor(histoff_buf, layout_cn_flat)
-    var scratch = TileTensor(scratch_buf, layout_one)
-
-    ctx.enqueue_function[emit_isects](
-        bboxes,
-        depths,
-        offsets,
-        counts,
-        keys,
-        vals,
-        Int32(n_gauss),
-        Int32(N_TILES_X),
-        Int32(N_TILES),
-        grid_dim=(gblocks, C),
-        block_dim=TPB,
-    )
-    # snapshot the unsorted pairs for the bitonic cross-check
-    ctx.enqueue_copy(dst_buf=keys_bit_buf, src_buf=keys_buf)
-    ctx.enqueue_copy(dst_buf=vals_bit_buf, src_buf=vals_buf)
-
-    radix_sort_pairs(
+    var host = spread_scene(N_GAUSS)
+    var scene = DeviceScene(
         ctx,
-        hist,
-        hist_off,
-        block_sums,
-        scratch,
-        keys_buf,
-        vals_buf,
-        keys_alt_buf,
-        vals_alt_buf,
-        n_isects,
+        host.means,
+        host.quats,
+        host.scales,
+        host.colors,
+        host.opacities,
+        view_matrix(),
+        intrinsics(FOCAL, CX, CY),
     )
-    print("radix:", RADIX_PASSES, "passes over", n_rblocks, "blocks")
-
-    # Independent sort of the same data, to check the radix sort against.
-    var sort_blocks = ceildiv(n_pow2, TPB)
-    var k = 2
-    while k <= n_pow2:
-        var j = k // 2
-        while j > 0:
-            ctx.enqueue_function[bitonic_step](
-                keys_bit,
-                vals_bit,
-                Int32(n_pow2),
-                Int32(k),
-                Int32(j),
-                grid_dim=sort_blocks,
-                block_dim=TPB,
-            )
-            j //= 2
-        k *= 2
-    ctx.synchronize()
-
-    var sort_diff = 0
-    with keys_buf.map_to_host() as rk:
-        with vals_buf.map_to_host() as rv:
-            with keys_bit_buf.map_to_host() as bk:
-                with vals_bit_buf.map_to_host() as bv:
-                    for i in range(n_isects):
-                        if rk[i] != bk[i]:
-                            sort_diff += 1
-                        elif rv[i] != bv[i]:
-                            # only a real disagreement if the keys are unique
-                            if i == 0 or rk[i] != rk[i - 1]:
-                                if i + 1 >= n_isects or rk[i] != rk[i + 1]:
-                                    sort_diff += 1
-    print("radix vs bitonic: ", sort_diff, "differing slots of", n_isects)
-
-    tileoff_buf.enqueue_fill(Int32(n_isects))
-    ctx.enqueue_function[write_tile_offsets](
-        keys,
-        tile_offsets,
-        Int32(n_isects),
-        grid_dim=ceildiv(n_isects, TPB),
-        block_dim=TPB,
-    )
+    var bins = scene.bin(ctx, WIDTH, HEIGHT)
     ctx.synchronize()
 
     # ---- host reference --------------------------------------------------
-    var ref_counts = List[Int]()
-    for _ in range(C * N_TILES):
-        ref_counts.append(0)
-    var bx0 = List[Int]()
-    var by0 = List[Int]()
-    var bx1 = List[Int]()
-    var by1 = List[Int]()
-    var bz = List[Float32]()
-    for g in range(n_gauss):
-        var r = ref_bbox(g, n_gauss)
-        bx0.append(r[0])
-        by0.append(r[1])
-        bx1.append(r[2])
-        by1.append(r[3])
-        bz.append(r[4])
+    var ref_counts = List[Int](length=N_TILES, fill=0)
+    var boxes = List[Tuple[Int, Int, Int, Int, Float32]]()
     var ref_total = 0
-    var culled = 0
-    for g in range(n_gauss):
-        if bx1[g] <= bx0[g]:
-            culled += 1
-            continue
-        for ty in range(by0[g], by1[g]):
-            for tx in range(bx0[g], bx1[g]):
+    for g in range(N_GAUSS):
+        var box = ref_bbox(g, N_GAUSS)
+        for ty in range(box[1], box[3]):
+            for tx in range(box[0], box[2]):
                 ref_counts[ty * N_TILES_X + tx] += 1
                 ref_total += 1
-
-    print(
-        "host reference:",
-        ref_total,
-        "intersections |",
-        culled,
-        "gaussians culled",
-    )
+        boxes.append(box)
+    print("intersections:", bins.n_isects, "| host reference:", ref_total)
 
     var bad_offsets = 0
-    var bad_sets = 0
+    var bad_members = 0
     var bad_order = 0
     var nonempty = 0
+    var last_tile = List[Int](length=N_GAUSS, fill=-1)  # where g last appeared
+    with bins.keys.map_to_host() as keys, bins.ids.map_to_host() as ids:
+        with bins.tile_offsets.map_to_host() as offsets:
+            var running = 0
+            for t in range(N_TILES):
+                var start = Int(offsets[t])
+                var end = Int(offsets[t + 1])
+                if start != running or end != running + ref_counts[t]:
+                    bad_offsets += 1
+                running += ref_counts[t]
+                if end > start:
+                    nonempty += 1
+                var ty, tx = divmod(t, N_TILES_X)
+                for i in range(start, end):
+                    var g = Int(ids[i])
+                    ref box = boxes[g]
+                    if (
+                        last_tile[g] == t
+                        or not box[0] <= tx < box[2]
+                        or not box[1] <= ty < box[3]
+                    ):
+                        bad_members += 1
+                    last_tile[g] = t
+                    if Int(keys[i] >> 32) != t:
+                        bad_order += 1
+                    if i > start and keys[i] < keys[i - 1]:
+                        bad_order += 1
 
-    with keys_buf.map_to_host() as kh:
-        with vals_buf.map_to_host() as vh:
-            with tileoff_buf.map_to_host() as th:
-                # tile_offsets must be the exclusive scan of the per-tile counts
-                var running = 0
-                for t in range(C * N_TILES):
-                    if Int(th[t]) != running:
-                        bad_offsets += 1
-                    running += ref_counts[t]
-                if running != ref_total:
-                    raise Error("reference scan disagrees with itself")
-
-                # per-tile membership and ordering
-                for t in range(C * N_TILES):
-                    var start = Int(th[t])
-                    var end = n_isects if t == C * N_TILES - 1 else Int(
-                        th[t + 1]
-                    )
-                    if end - start != ref_counts[t]:
-                        bad_sets += 1
-                        continue
-                    if end > start:
-                        nonempty += 1
-                    var want: Int = 0
-                    for g in range(n_gauss):
-                        if bx1[g] <= bx0[g]:
-                            continue
-                        var tx = t % N_TILES_X
-                        var ty = t // N_TILES_X
-                        if bx0[g] <= tx < bx1[g] and by0[g] <= ty < by1[g]:
-                            want |= 1 << g
-                    var got: Int = 0
-                    var prev_depth: UInt64 = 0
-                    for i in range(start, end):
-                        got |= 1 << Int(vh[i])
-                        if Int(kh[i] >> 32) != t:
-                            bad_order += 1
-                        var d = UInt64(kh[i] & 0xFFFFFFFF)
-                        if i > start and d < prev_depth:
-                            bad_order += 1
-                        prev_depth = d
-                    if got != want:
-                        bad_sets += 1
-
-    print("tiles with gaussians:", nonempty, "of", C * N_TILES)
+    print("tiles with gaussians:", nonempty, "of", N_TILES)
     print(
         "mismatches — offsets:",
         bad_offsets,
         "| tile membership:",
-        bad_sets,
+        bad_members,
         "| ordering:",
         bad_order,
     )
     if (
-        n_isects == ref_total
-        and bad_offsets == 0
-        and bad_sets == 0
-        and bad_order == 0
-        and nonempty > 0
-        and sort_diff == 0
+        bins.n_isects != ref_total
+        or bad_offsets + bad_members + bad_order != 0
+        or nonempty == 0
     ):
-        print(
-            "PASS: binning matches the host reference, and the radix sort"
-            " agrees with bitonic"
-        )
-    else:
         raise Error("FAIL: intersection stage disagrees with the reference")
+    print("PASS: binning and depth order match the host reference")
