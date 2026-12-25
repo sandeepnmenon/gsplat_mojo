@@ -43,7 +43,6 @@ whole loop is native Mojo.
 ## 4. First release
 
 - [ ] The same scene trained on at least two GPU vendors, results published
-- [ ] Sample scene with a known license
 - [ ] Install instructions tested on a clean machine per platform
 
 ## Later
