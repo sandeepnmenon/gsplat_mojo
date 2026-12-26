@@ -4,8 +4,8 @@
 **train and render splats on any GPU from one codebase**: posed images in,
 `.ply` out, in pure Mojo, with no CUDA, Python or PyTorch to install.
 
-**Status: early.** Rendering works; training is not written yet. See the
-[roadmap](ROADMAP.md).
+**Status: early.** Rendering and its gradients work; the training loop is not
+written yet. See the [roadmap](ROADMAP.md).
 
 ![A torus knot over a checkered floor, 300k gaussians](assets/render_preview.png)
 
@@ -15,7 +15,7 @@
 |---|---|
 | NVIDIA (Linux) | Runs; all checks pass on an RTX 2000 Ada |
 | AMD (Linux) | Kernels compile for CDNA3, RDNA3 and RDNA4; **not yet run on a device** |
-| Apple silicon | Not yet tried on a Mac |
+| Apple silicon | Kernels compile for Metal (M4); **not yet run on a Mac** |
 
 If you have an AMD GPU or a Mac, running the checks below and opening an issue
 with the output is the most useful contribution right now.
@@ -35,16 +35,19 @@ pixi run render-ply   # generates a 300k-gaussian PLY and renders it to render.p
 ```text
 load PLY -> spherical harmonics -> project and count -> prefix sum
          -> emit (tile, depth) keys -> radix sort -> tile offsets -> rasterize
+
+image gradient -> rasterize backward -> project backward
+               -> spherical harmonics backward
 ```
 
 | Path | Contents |
 |---|---|
-| `gsplat/gsplat_kernels/` | The Mojo package: loader, binning, sort, rasterizer |
+| `gsplat/gsplat_kernels/` | The Mojo package: loader, projection, sort, rasterizer, gradients |
 | `gsplat/tests/` | Self-checking programs, one per stage |
 
-`render()` in `gsplat_kernels/render.mojo` is the entry point. It takes any
-image size and any number of gaussians and cameras, up to GPU memory and 2^31
-gaussian-tile intersections.
+`render()` and `render_backward()` in `gsplat_kernels/render.mojo` are the
+entry points. They take any image size and any number of gaussians and cameras,
+up to GPU memory and 2^31 gaussian-tile intersections.
 
 Shading is the standard one (EWA splatting): each gaussian is projected once to
 a 2D ellipse, and its opacity falls off with distance from the centre. It
@@ -53,6 +56,11 @@ trained. On the 6.1M-gaussian Mip-NeRF 360 bicycle scene, three 1237x822 views
 match gsplat 1.6.0 with a mean error of about 1e-6 and a maximum of 0.0042, on
 a 0 to 1 scale.
 
+Gradients of position, rotation, scale, opacity and colour are checked against
+finite differences of a separate float64 renderer, and agree to a few parts in
+a million of the largest. On the same bicycle views they also match gsplat's:
+the median gaussian differs by less than 0.01%.
+
 ## Checks
 
 Each program compares the GPU with an independent reference and exits non-zero
@@ -60,10 +68,11 @@ on a mismatch. Run from `gsplat/`:
 
 ```bash
 pixi run forward      # rasterizer: closed form, float64 reference, hard cases
+pixi run gradients    # backward pass: finite differences in float64
 pixi run intersect    # binning and depth order: serial reference
 pixi run primitives   # prefix sum and radix sort: serial host versions
 pixi run sizes        # image sizes: float64 reference; cameras; 1.5M gaussians
-pixi run sh           # spherical harmonics: closed-form basis
+pixi run sh           # spherical harmonics and gradient: closed-form basis
 pixi run render-ply   # PLY loader, and every pixel against a float64 reference
 pixi run mojo format gsplat_kernels tests
 ```

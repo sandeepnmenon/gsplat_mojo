@@ -17,7 +17,7 @@ concurrency:
 
 jobs:
   kernels:
-    name: Kernels compile for NVIDIA and AMD
+    name: Kernels compile for NVIDIA, AMD and Apple
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     defaults:
@@ -37,9 +37,9 @@ jobs:
           git diff --exit-code
       - name: Compile for each GPU family
         run: |
-          for gpu in sm_89 gfx942 gfx1100 gfx1201; do
-            for test in forward_test intersect_test primitives_test \
-                        sizes_test sh_test render_ply; do
+          for gpu in sm_89 gfx942 gfx1100 gfx1201 metal:4; do
+            for test in forward_test gradient_test intersect_test \
+                        primitives_test sizes_test sh_test render_ply; do
               echo "== $gpu $test"
               pixi run mojo build --target-accelerator "$gpu" \
                 -I . -I tests "tests/$test.mojo" -o "$RUNNER_TEMP/$test"

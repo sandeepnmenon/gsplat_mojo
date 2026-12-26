@@ -57,7 +57,6 @@ comptime CX = Float32(IMG_W) * 0.5 + 0.5
 comptime CY = Float32(IMG_H) * 0.5 + 0.5
 
 comptime BG = SIMD[DTYPE, 4](0.1, 0.15, 0.2, 0.0)
-comptime MASKED_TILE = 0  # one tile forced invisible, to cover the mask path
 comptime TOL: Float32 = 1e-4
 
 
@@ -78,8 +77,6 @@ def closed_form(x: Int, y: Int) -> Tuple[SIMD[DTYPE, 4], Float32]:
     On the axis an isotropic gaussian projects to a circle of variance
     (focal * scale / z)^2, plus the blur.
     """
-    if (y // TILE) * N_TILES_X + x // TILE == MASKED_TILE:
-        return (BG, Float32(0.0))
     var dx = Float32(x) + 0.5 - CX
     var dy = Float32(y) + 0.5 - CY
     var color = SIMD[DTYPE, 4](0.0)
@@ -157,14 +154,11 @@ def main() raises:
         )
         order.append(g)  # index order is already front to back here
     var axis_scene = DeviceScene(ctx, axis, identity, ks)
-    var masks = List[Int32](length=N_TILES, fill=1)
-    masks[MASKED_TILE] = 0
     var offsets1, ids1 = every_tile(order)
     var image1 = axis_scene.rasterize(
         ctx,
         axis_scene.bin(ctx, IMG_W, IMG_H),
         background,
-        masks,
         upload(ctx, offsets1),
         upload(ctx, ids1),
         IMG_W,
@@ -196,14 +190,12 @@ def main() raises:
         while j > 0 and depths[order[j - 1]] > depths[order[j]]:
             order.swap_elements(j - 1, j)
             j -= 1
-    masks[MASKED_TILE] = 1
     var offsets2, ids2 = every_tile(order)
     var bins = scene.bin(ctx, IMG_W, IMG_H)
     var image2 = scene.rasterize(
         ctx,
         bins,
         background,
-        masks,
         upload(ctx, offsets2),
         upload(ctx, ids2),
         IMG_W,
@@ -218,7 +210,6 @@ def main() raises:
         ctx,
         bins,
         background,
-        masks,
         bins.tile_offsets,
         bins.ids,
         IMG_W,

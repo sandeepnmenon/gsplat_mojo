@@ -9,6 +9,8 @@ This test drives the kernel directly with degree-3 coefficients and checks:
      literals the kernel uses -- so a mistyped constant is caught
   3. the result actually depends on view direction: moving the camera changes
      the colours, which a constant-colour implementation would not do
+  4. the gradients by coefficient and by mean, summed over two cameras, match
+     finite differences of the float64 reference in `refmath.mojo`
 """
 
 from std.math import pi, sqrt
@@ -17,9 +19,13 @@ from std.testing import assert_raises
 from max.gpu.host import DeviceBuffer, DeviceContext
 from layout import Idx, TileTensor, row_major
 
-from device_scene import upload
+from device_scene import ALREADY_THERE, upload
 from gsplat_kernels.config import CDIM, DTYPE
-from gsplat_kernels.spherical_harmonics import compute_colors_from_sh
+from gsplat_kernels.spherical_harmonics import (
+    compute_colors_from_sh,
+    sh_backward,
+)
+from refmath import reference_sh, widen
 from scene import rnd
 
 comptime SH_COEFFS = 16  # degree 3
@@ -29,62 +35,6 @@ comptime TOL: Float32 = 1e-5
 
 def _shk(sh: List[Float32], g: Int, i: Int, ch: Int) -> Float32:
     return sh[(g * SH_COEFFS + i) * 3 + ch]
-
-
-def host_sh(
-    sh: List[Float32],
-    g: Int,
-    deg: Int,
-    dx: Float32,
-    dy: Float32,
-    dz: Float32,
-    ch: Int,
-) -> Float32:
-    """Independent SH evaluation; constants come from their closed forms."""
-    var c0 = 0.5 * sqrt(1.0 / Float32(pi))
-    var c1 = 0.5 * sqrt(3.0 / Float32(pi))
-    var c20 = 0.5 * sqrt(15.0 / Float32(pi))
-    var c22 = 0.25 * sqrt(5.0 / Float32(pi))
-    var c24 = 0.25 * sqrt(15.0 / Float32(pi))
-    var c30 = 0.25 * sqrt(35.0 / (2.0 * Float32(pi)))
-    var c31 = 0.5 * sqrt(105.0 / Float32(pi))
-    var c32 = 0.25 * sqrt(21.0 / (2.0 * Float32(pi)))
-    var c33 = 0.25 * sqrt(7.0 / Float32(pi))
-    var c35 = 0.25 * sqrt(105.0 / Float32(pi))
-
-    var v = c0 * _shk(sh, g, 0, ch)
-    if deg >= 1:
-        v += (
-            -c1 * dy * _shk(sh, g, 1, ch)
-            + c1 * dz * _shk(sh, g, 2, ch)
-            - c1 * dx * _shk(sh, g, 3, ch)
-        )
-        if deg >= 2:
-            var xx = dx * dx
-            var yy = dy * dy
-            var zz = dz * dz
-            v += c20 * dx * dy * _shk(sh, g, 4, ch)
-            v += -c20 * dy * dz * _shk(sh, g, 5, ch)
-            v += c22 * (2.0 * zz - xx - yy) * _shk(sh, g, 6, ch)
-            v += -c20 * dx * dz * _shk(sh, g, 7, ch)
-            v += c24 * (xx - yy) * _shk(sh, g, 8, ch)
-            if deg >= 3:
-                v += -c30 * dy * (3.0 * xx - yy) * _shk(sh, g, 9, ch)
-                v += c31 * dx * dy * dz * _shk(sh, g, 10, ch)
-                v += -c32 * dy * (4.0 * zz - xx - yy) * _shk(sh, g, 11, ch)
-                v += (
-                    c33
-                    * dz
-                    * (2.0 * zz - 3.0 * xx - 3.0 * yy)
-                    * _shk(sh, g, 12, ch)
-                )
-                v += -c32 * dx * (4.0 * zz - xx - yy) * _shk(sh, g, 13, ch)
-                v += c35 * dz * (xx - yy) * _shk(sh, g, 14, ch)
-                v += -c30 * dx * (xx - 3.0 * yy) * _shk(sh, g, 15, ch)
-    v += 0.5
-    if v < 0.0:
-        v = 0.0
-    return v
 
 
 def compare(
@@ -97,20 +47,18 @@ def compare(
     ey: Float32,
     ez: Float32,
 ) -> Float32:
+    var wide = widen(sh_ref)
     var worst: Float32 = 0.0
     for g in range(n):
-        var dx = means[g * 3 + 0] - ex
-        var dy = means[g * 3 + 1] - ey
-        var dz = means[g * 3 + 2] - ez
-        var L = sqrt(dx * dx + dy * dy + dz * dz)
-        dx /= L
-        dy /= L
-        dz /= L
-        comptime for ch in range(CDIM):
-            var want = host_sh(sh_ref, g, deg, dx, dy, dz, ch)
-            var d = abs(got[g * CDIM + ch] - want)
-            if d > worst:
-                worst = d
+        var direction = SIMD[DType.float64, 4](
+            Float64(means[g * 3 + 0]) - Float64(ex),
+            Float64(means[g * 3 + 1]) - Float64(ey),
+            Float64(means[g * 3 + 2]) - Float64(ez),
+            0.0,
+        )
+        for ch in range(CDIM):
+            var want = reference_sh(wide, g * SH_COEFFS * 3, deg, direction, ch)
+            worst = max(worst, abs(got[g * CDIM + ch] - Float32(want)))
     return worst
 
 
@@ -150,6 +98,113 @@ def device_colors(
         for i in range(n * CDIM):
             out.append(host[i])
     return out^
+
+
+def check_gradients(
+    ctx: DeviceContext, sh: List[Float32], means: List[Float32], degree: Int
+) raises:
+    """Loss: a fixed random weighting of every colour seen by two cameras."""
+    var n = len(means) // 3
+    var eyes: List[List[Float32]] = [[0.4, -0.3, -1.5], [-2.0, 1.5, -4.0]]
+    var views: List[Float32] = []
+    for eye in eyes:
+        views.extend(look_from(eye[0], eye[1], eye[2]))
+    var weights: List[Float32] = []  # [C, N, 3]
+    for i in range(2 * n * CDIM):
+        weights.append(2.0 * rnd(i, 31) - 1.0)
+
+    var sh_buf = upload(ctx, sh)
+    var means_buf = upload(ctx, means)
+    var view_buf = upload(ctx, views)
+    var weight_buf = upload(ctx, weights)
+    var colors = ctx.enqueue_create_buffer[DTYPE](2 * n * CDIM)
+    var d_sh = ctx.enqueue_create_buffer[DTYPE](len(sh))
+    var d_means = ctx.enqueue_create_buffer[DTYPE](len(means))
+    d_sh.enqueue_fill(ALREADY_THERE)
+    d_means.enqueue_fill(ALREADY_THERE)
+    var sh_view = TileTensor(sh_buf, row_major(n, SH_COEFFS, Idx[3]))
+    var means_view = TileTensor(means_buf, row_major(n, Idx[3]))
+    var cameras = TileTensor(view_buf, row_major(2, Idx[4], Idx[4]))
+    var colors_view = TileTensor(colors, row_major(2, n, Idx[3]))
+    compute_colors_from_sh(
+        ctx, sh_view, means_view, cameras, colors_view, degree
+    )
+    sh_backward(
+        ctx,
+        sh_view,
+        means_view,
+        cameras,
+        colors_view.as_imm(),
+        TileTensor(weight_buf, row_major(2, n, Idx[3])),
+        TileTensor(d_sh, row_major(n, SH_COEFFS, Idx[3])),
+        TileTensor(d_means, row_major(n, Idx[3])),
+        degree,
+    )
+
+    comptime step: Float64 = 1e-6
+    var wide = widen(sh)
+    var worst_sh: Float64 = 0.0
+    var worst_mean: Float64 = 0.0
+    var n_clipped = 0
+    with d_sh.map_to_host() as got_sh, d_means.map_to_host() as got_means:
+        for g in range(n):
+            var first = g * SH_COEFFS * 3
+            var directions: List[SIMD[DType.float64, 4]] = []
+            for eye in eyes:
+                var d = SIMD[DType.float64, 4](0.0)
+                for k in range(3):
+                    d[k] = Float64(means[g * 3 + k]) - Float64(eye[k])
+                directions.append(d)
+
+            for i in range(SH_COEFFS * 3):
+                var ch = i % 3
+                var want: Float64 = 0.0
+                for c in range(2):
+                    var d = directions[c]
+                    var kept = wide[first + i]
+                    wide[first + i] = kept + step
+                    var above = reference_sh(wide, first, degree, d, ch)
+                    wide[first + i] = kept - step
+                    var below = reference_sh(wide, first, degree, d, ch)
+                    wide[first + i] = kept
+                    n_clipped += Int(above == 0.0)
+                    want += (
+                        Float64(weights[(c * n + g) * 3 + ch])
+                        * (above - below)
+                        / (2.0 * step)
+                    )
+                worst_sh = max(
+                    worst_sh,
+                    abs(Float64(got_sh[first + i] - ALREADY_THERE) - want),
+                )
+
+            for k in range(3):
+                var want: Float64 = 0.0
+                for c in range(2):
+                    var d = directions[c]
+                    for ch in range(3):
+                        var moved = d
+                        moved[k] = d[k] + step
+                        var above = reference_sh(wide, first, degree, moved, ch)
+                        moved[k] = d[k] - step
+                        var below = reference_sh(wide, first, degree, moved, ch)
+                        want += (
+                            Float64(weights[(c * n + g) * 3 + ch])
+                            * (above - below)
+                            / (2.0 * step)
+                        )
+                worst_mean = max(
+                    worst_mean,
+                    abs(Float64(got_means[g * 3 + k] - ALREADY_THERE) - want),
+                )
+    print(
+        t"gradients at degree {degree}: max err by coefficient"
+        t" {Float32(worst_sh)}, by mean {Float32(worst_mean)}"
+    )
+    if n_clipped == 0:
+        raise Error("FAIL: no colour was clipped at zero")
+    if max(worst_sh, worst_mean) > 1e-5:
+        raise Error("FAIL: a gradient does not match finite differences")
 
 
 def main() raises:
@@ -202,7 +257,11 @@ def main() raises:
         "(0 would mean view-independent)",
     )
 
-    # ---- 4. a degree the coefficients cannot supply is refused ----
+    # ---- 4. gradients ----
+    check_gradients(ctx, sh_ref, means_ref, 3)
+    check_gradients(ctx, sh_ref, means_ref, 1)
+
+    # ---- 5. a degree the coefficients cannot supply is refused ----
     with assert_raises(contains="too few coefficients"):
         _ = device_colors(ctx, sh, means, first, n, 4, 2)
 

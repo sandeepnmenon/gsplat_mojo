@@ -5,12 +5,37 @@ J Sigma J^T, then an explicit 2x2 inverse. It shares no code with the kernels,
 which reach the same ellipse without forming a 3D covariance.
 """
 
-from std.math import ceil, exp, sqrt
+from std.math import ceil, exp, pi, sqrt
 
 from device_scene import Image
 from scene import HostScene
 
 comptime Matrix3 = SIMD[DType.float64, 16]  # row-major, lanes 0..8
+
+
+struct RefScene(Copyable, Movable):
+    """The gaussians in float64, so that one can be nudged by a tiny amount."""
+
+    var means: List[Float64]
+    var quats: List[Float64]
+    var scales: List[Float64]
+    var colors: List[Float64]
+    var opacities: List[Float64]
+
+    @implicit
+    def __init__(out self, host: HostScene):
+        self.means = widen(host.means)
+        self.quats = widen(host.quats)
+        self.scales = widen(host.scales)
+        self.colors = widen(host.colors)
+        self.opacities = widen(host.opacities)
+
+
+def widen(values: List[Float32]) -> List[Float64]:
+    var out = List[Float64](capacity=len(values))
+    for value in values:
+        out.append(Float64(value))
+    return out^
 
 
 @fieldwise_init
@@ -47,17 +72,22 @@ def _product(a: Matrix3, b: Matrix3, transpose_b: Bool) -> Matrix3:
 
 
 def project_splat(
-    scene: HostScene,
+    scene: RefScene,
     g: Int,
     view: List[Float32],
     ks: List[Float32],
     width: Int,
     height: Int,
 ) -> RefSplat:
-    var x = Float64(scene.quats[g * 4])
-    var y = Float64(scene.quats[g * 4 + 1])
-    var z = Float64(scene.quats[g * 4 + 2])
-    var w = Float64(scene.quats[g * 4 + 3])
+    var x = scene.quats[g * 4]
+    var y = scene.quats[g * 4 + 1]
+    var z = scene.quats[g * 4 + 2]
+    var w = scene.quats[g * 4 + 3]
+    var length = sqrt(x * x + y * y + z * z + w * w)
+    x /= length
+    y /= length
+    z /= length
+    w /= length
     var rs = Matrix3(0.0)
     rs[0] = 1.0 - 2.0 * (y * y + z * z)
     rs[1] = 2.0 * (x * y - z * w)
@@ -73,9 +103,9 @@ def project_splat(
     for r in range(3):
         cam[r] = Float64(view[r * 4 + 3])
         for c in range(3):
-            rs[r * 3 + c] *= Float64(scene.scales[g * 3 + c])
+            rs[r * 3 + c] *= scene.scales[g * 3 + c]
             rot[r * 3 + c] = Float64(view[r * 4 + c])
-            cam[r] += rot[r * 3 + c] * Float64(scene.means[g * 3 + c])
+            cam[r] += rot[r * 3 + c] * scene.means[g * 3 + c]
     var cov_world = _product(rs, rs, True)
     var cov = _product(_product(rot, cov_world, False), rot, True)
 
@@ -128,10 +158,12 @@ struct HostImage(Movable):
     var colors: List[Float64]
     var alphas: List[Float64]
     var ambiguous: List[Bool]
+    var n_saturated: Int  # pixels that stopped before the end of the list
+    var n_capped: Int  # contributions held at MAX_ALPHA
 
     def __init__(
         out self,
-        scene: HostScene,
+        scene: RefScene,
         view: List[Float32],
         ks: List[Float32],
         width: Int,
@@ -143,6 +175,8 @@ struct HostImage(Movable):
         self.colors = List[Float64](length=width * height * 3, fill=0.0)
         self.alphas = List[Float64](length=width * height, fill=0.0)
         self.ambiguous = List[Bool](length=width * height, fill=False)
+        self.n_saturated = 0
+        self.n_capped = 0
         var transmittance = List[Float64](length=width * height, fill=1.0)
         var done = List[Bool](length=width * height, fill=False)
 
@@ -152,9 +186,9 @@ struct HostImage(Movable):
             splats.append(project_splat(scene, g, view, ks, width, height))
             # Depth in float32, ties by index. Splats closer together than its
             # rounding error have no right order, only the renderer's.
-            var z = view[8] * scene.means[g * 3]
-            z += view[9] * scene.means[g * 3 + 1]
-            z += view[10] * scene.means[g * 3 + 2]
+            var z = view[8] * Float32(scene.means[g * 3])
+            z += view[9] * Float32(scene.means[g * 3 + 1])
+            z += view[10] * Float32(scene.means[g * 3 + 2])
             z += view[11]
             if z >= 0.2:
                 order.append(
@@ -165,7 +199,7 @@ struct HostImage(Movable):
         for key in order:
             var g = Int(key & 0xFFFFFFFF)
             ref splat = splats[g]
-            var opacity = Float64(scene.opacities[g])
+            var opacity = scene.opacities[g]
             # Wider than the 3.33 sigma at which opacity 1 reaches 1/255.
             var rx = 3.6 * sqrt(splat.var_x) + 1.0
             var ry = 3.6 * sqrt(splat.var_y) + 1.0
@@ -185,18 +219,18 @@ struct HostImage(Movable):
                         self.ambiguous[p] = True
                     if alpha < 1.0 / 255.0:
                         continue
+                    self.n_capped += Int(alpha > 0.99)
                     alpha = min(alpha, 0.99)
                     var next = transmittance[p] * (1.0 - alpha)
                     if abs(next * 1e4 - 1.0) < 1e-2:
                         self.ambiguous[p] = True
                     if next <= 1e-4:
                         done[p] = True
+                        self.n_saturated += 1
                         continue
                     for k in range(3):
                         self.colors[p * 3 + k] += (
-                            alpha
-                            * transmittance[p]
-                            * Float64(scene.colors[g * 3 + k])
+                            alpha * transmittance[p] * scene.colors[g * 3 + k]
                         )
                     transmittance[p] = next
         for p in range(width * height):
@@ -243,3 +277,43 @@ struct HostImage(Movable):
             raise Error(t"FAIL: {name}: the reference image is empty")
         if n_off > 0 or worst_ambiguous > 0.011:
             raise Error(t"FAIL: {name}: {n_off} pixels over {tolerance}")
+
+
+def reference_sh(
+    sh: List[Float64],
+    first: Int,
+    degree: Int,
+    direction: SIMD[DType.float64, 4],
+    channel: Int,
+) -> Float64:
+    """One colour channel seen along `direction`, which need not be unit.
+
+    `sh[first + 3 * i + channel]` is coefficient i. The constants come from
+    their closed forms, where the kernel has decimal literals.
+    """
+    var d = direction / sqrt((direction * direction).reduce_add())
+    var x = d[0]
+    var y = d[1]
+    var z = d[2]
+    var basis: List[Float64] = [
+        0.5 * sqrt(1.0 / pi),
+        -0.5 * sqrt(3.0 / pi) * y,
+        0.5 * sqrt(3.0 / pi) * z,
+        -0.5 * sqrt(3.0 / pi) * x,
+        0.5 * sqrt(15.0 / pi) * x * y,
+        -0.5 * sqrt(15.0 / pi) * y * z,
+        0.25 * sqrt(5.0 / pi) * (2.0 * z * z - x * x - y * y),
+        -0.5 * sqrt(15.0 / pi) * x * z,
+        0.25 * sqrt(15.0 / pi) * (x * x - y * y),
+        -0.25 * sqrt(35.0 / (2.0 * pi)) * y * (3.0 * x * x - y * y),
+        0.5 * sqrt(105.0 / pi) * x * y * z,
+        -0.25 * sqrt(21.0 / (2.0 * pi)) * y * (4.0 * z * z - x * x - y * y),
+        0.25 * sqrt(7.0 / pi) * z * (2.0 * z * z - 3.0 * x * x - 3.0 * y * y),
+        -0.25 * sqrt(21.0 / (2.0 * pi)) * x * (4.0 * z * z - x * x - y * y),
+        0.25 * sqrt(105.0 / pi) * z * (x * x - y * y),
+        -0.25 * sqrt(35.0 / (2.0 * pi)) * x * (x * x - 3.0 * y * y),
+    ]
+    var value: Float64 = 0.5
+    for i in range((degree + 1) * (degree + 1)):
+        value += basis[i] * sh[first + 3 * i + channel]
+    return max(value, 0.0)

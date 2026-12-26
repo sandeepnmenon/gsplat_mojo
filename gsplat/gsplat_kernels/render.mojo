@@ -1,6 +1,7 @@
-"""The forward pass: gaussians on the device in, images on the device out.
+"""Gaussians on the device in, images on the device out, and back again.
 
-Projects, bins, depth-sorts and rasterizes. The number of gaussians and cameras
+`render` projects, bins, depth-sorts and rasterizes. `render_backward` turns
+the gradient of a loss by the image into its gradient by the gaussians. The number of gaussians and cameras
 and the image size are all read from the tensors.
 """
 
@@ -10,7 +11,6 @@ from layout import Idx, ImmTileTensor, MutTileTensor, TileTensor, row_major
 from gsplat_kernels.config import (
     CDIM,
     DTYPE,
-    IDTYPE,
     LayoutC33,
     LayoutC44,
     LayoutCHW,
@@ -20,8 +20,9 @@ from gsplat_kernels.config import (
     LayoutN3,
     LayoutN4,
 )
-from gsplat_kernels.intersect import bin_gaussians
-from gsplat_kernels.rasterize import rasterize
+from gsplat_kernels.intersect import TileBins, bin_gaussians
+from gsplat_kernels.project import project_backward
+from gsplat_kernels.rasterize import rasterize, rasterize_backward
 
 
 def render(
@@ -35,12 +36,13 @@ def render(
     ks: ImmTileTensor[DTYPE, LayoutC33, _],
     render_colors: MutTileTensor[DTYPE, LayoutCHW3, _],
     render_alphas: MutTileTensor[DTYPE, LayoutCHW, _],
-) raises:
+) raises -> TileBins:
     """Render every camera's view over black into the caller's buffers.
 
     Inputs are render values, not the trainer's raw parameters: linear scales,
-    opacities in [0, 1], RGB colours, and normalized (x, y, z, w) quaternions.
-    The final kernels are only enqueued; synchronize `ctx` before reading.
+    opacities in [0, 1], RGB colours, and (x, y, z, w) quaternions of any
+    length. The final kernels are only enqueued; synchronize `ctx` before
+    reading. The returned tile lists are what `render_backward` needs.
     """
     var n = Int(means.dim[0]())
     var n_cameras = Int(viewmats.dim[0]())
@@ -70,12 +72,8 @@ def render(
     var bins = bin_gaussians(
         ctx, means, quats, scales, opacities, viewmats, ks, width, height
     )
-    var n_tiles = n_cameras * bins.n_tiles_y * bins.n_tiles_x
     var backgrounds = ctx.enqueue_create_buffer[DTYPE](n_cameras * CDIM)
-    var masks = ctx.enqueue_create_buffer[IDTYPE](n_tiles)
-    var last_ids = ctx.enqueue_create_buffer[IDTYPE](n_cameras * height * width)
     backgrounds.enqueue_fill(0.0)
-    masks.enqueue_fill(1)
     rasterize(
         ctx,
         TileTensor(bins.means2d, row_major(n_cameras, n, Idx[2])),
@@ -83,10 +81,98 @@ def render(
         colors,
         opacities,
         TileTensor(backgrounds, row_major(n_cameras, Idx[CDIM])),
-        TileTensor(masks, row_major(n_cameras, bins.n_tiles_y, bins.n_tiles_x)),
-        TileTensor(bins.tile_offsets, row_major(n_tiles + 1)),
+        TileTensor(bins.tile_offsets, row_major(len(bins.tile_offsets))),
         TileTensor(bins.ids, row_major(len(bins.ids))),
         render_colors,
         render_alphas,
-        TileTensor(last_ids, row_major(n_cameras, height, width)),
+    )
+    return bins^
+
+
+def render_backward(
+    ctx: DeviceContext,
+    bins: TileBins,
+    means: ImmTileTensor[DTYPE, LayoutN3, _],
+    quats: ImmTileTensor[DTYPE, LayoutN4, _],
+    scales: ImmTileTensor[DTYPE, LayoutN3, _],
+    colors: ImmTileTensor[DTYPE, LayoutCN3, _],
+    opacities: ImmTileTensor[DTYPE, LayoutCN, _],
+    viewmats: ImmTileTensor[DTYPE, LayoutC44, _],
+    ks: ImmTileTensor[DTYPE, LayoutC33, _],
+    render_colors: ImmTileTensor[DTYPE, LayoutCHW3, _],
+    render_alphas: ImmTileTensor[DTYPE, LayoutCHW, _],
+    grad_render_colors: ImmTileTensor[DTYPE, LayoutCHW3, _],
+    grad_render_alphas: ImmTileTensor[DTYPE, LayoutCHW, _],
+    grad_means: MutTileTensor[DTYPE, LayoutN3, _],
+    grad_quats: MutTileTensor[DTYPE, LayoutN4, _],
+    grad_scales: MutTileTensor[DTYPE, LayoutN3, _],
+    grad_colors: MutTileTensor[DTYPE, LayoutCN3, _],
+    grad_opacities: MutTileTensor[DTYPE, LayoutCN, _],
+) raises:
+    """Add a loss's gradient by every gaussian to the last five tensors.
+
+    Takes the inputs of `render`, the tile lists and image it produced, and
+    the loss's gradient by that image. Clear the outputs before the first call:
+    adding lets several losses or views share them. Kernels are only enqueued.
+    """
+    var n = Int(means.dim[0]())
+    var n_cameras = Int(viewmats.dim[0]())
+    var height = Int(render_alphas.dim[1]())
+    var width = Int(render_alphas.dim[2]())
+    if (
+        Int(grad_means.dim[0]()) != n
+        or Int(grad_quats.dim[0]()) != n
+        or Int(grad_scales.dim[0]()) != n
+        or Int(grad_colors.dim[1]()) != n
+        or Int(grad_opacities.dim[1]()) != n
+        or Int(grad_colors.dim[0]()) != n_cameras
+        or Int(grad_opacities.dim[0]()) != n_cameras
+        or len(bins.means2d) != n_cameras * n * 2
+    ):
+        raise Error("render_backward: a gradient differs in shape")
+    if (
+        Int(grad_render_colors.dim[0]()) != n_cameras
+        or Int(grad_render_colors.dim[1]()) != height
+        or Int(grad_render_colors.dim[2]()) != width
+        or Int(grad_render_alphas.dim[0]()) != n_cameras
+        or Int(grad_render_alphas.dim[1]()) != height
+        or Int(grad_render_alphas.dim[2]()) != width
+    ):
+        raise Error("render_backward: image gradients differ in shape")
+
+    var grad_means2d = ctx.enqueue_create_buffer[DTYPE](n_cameras * n * 2)
+    var grad_ellipses = ctx.enqueue_create_buffer[DTYPE](n_cameras * n * 3)
+    grad_means2d.enqueue_fill(0.0)
+    grad_ellipses.enqueue_fill(0.0)
+    rasterize_backward(
+        ctx,
+        TileTensor(bins.means2d, row_major(n_cameras, n, Idx[2])),
+        TileTensor(bins.ellipses, row_major(n_cameras, n, Idx[3])),
+        colors,
+        opacities,
+        TileTensor(bins.tile_offsets, row_major(len(bins.tile_offsets))),
+        TileTensor(bins.ids, row_major(len(bins.ids))),
+        render_colors,
+        render_alphas,
+        grad_render_colors,
+        grad_render_alphas,
+        TileTensor(grad_means2d, row_major(n_cameras, n, Idx[2])),
+        TileTensor(grad_ellipses, row_major(n_cameras, n, Idx[3])),
+        grad_colors,
+        grad_opacities,
+    )
+    project_backward(
+        ctx,
+        means,
+        quats,
+        scales,
+        viewmats,
+        ks,
+        TileTensor(grad_means2d, row_major(n_cameras, n, Idx[2])).as_imm(),
+        TileTensor(grad_ellipses, row_major(n_cameras, n, Idx[3])).as_imm(),
+        grad_means,
+        grad_quats,
+        grad_scales,
+        width,
+        height,
     )
