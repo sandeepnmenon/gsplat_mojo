@@ -9,10 +9,12 @@ version = "0.1.0a0"
 forward = "mojo run -I . -I tests tests/forward_test.mojo"
 gradients = "mojo run -I . -I tests tests/gradient_test.mojo"
 intersect = "mojo run -I . -I tests tests/intersect_test.mojo"
+loss = "mojo run -I . -I tests tests/loss_test.mojo"
 primitives = "mojo run -I . -I tests tests/primitives_test.mojo"
 render-ply = "mojo run -I . -I tests tests/render_ply.mojo"
 sh = "mojo run -I . -I tests tests/sh_test.mojo"
 sizes = "mojo run -I . -I tests tests/sizes_test.mojo"
+train = "mojo run -I . -I tests tests/train_test.mojo"
 
 [dependencies]
 max-core = "==27.1.0.dev2026122405"

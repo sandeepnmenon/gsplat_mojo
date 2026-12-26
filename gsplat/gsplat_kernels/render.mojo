@@ -1,8 +1,9 @@
 """Gaussians on the device in, images on the device out, and back again.
 
 `render` projects, bins, depth-sorts and rasterizes. `render_backward` turns
-the gradient of a loss by the image into its gradient by the gaussians. The number of gaussians and cameras
-and the image size are all read from the tensors.
+the gradient of a loss by the image into its gradient by the gaussians. The
+number of gaussians and cameras and the image size are all read from the
+tensors.
 """
 
 from max.gpu.host import DeviceContext

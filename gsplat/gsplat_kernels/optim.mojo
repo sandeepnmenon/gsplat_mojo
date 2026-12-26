@@ -1,0 +1,144 @@
+"""Parameters and the Adam optimizer, after `torch.optim`.
+
+    var optimizer = Adam(ctx, [ParamGroup(means, lr=1.6e-4)], eps=1e-15)
+    optimizer.zero_grad()
+    ...  # add to means.grad
+    optimizer.step(ctx)
+"""
+
+from std.math import ceildiv, exp, log, sqrt
+from max.gpu import global_idx
+from max.gpu.host import DeviceBuffer, DeviceContext
+from layout import ImmTileTensor, MutTileTensor, TileTensor, row_major
+
+from gsplat_kernels.config import DTYPE, TPB, LayoutN
+
+
+struct Parameter(Copyable, Movable):
+    """A tensor to train and its gradient, as in `torch.nn.Parameter`.
+
+    A copy refers to the same two buffers, so a model and its optimizer can
+    both hold one.
+    """
+
+    var data: DeviceBuffer[DTYPE]
+    var grad: DeviceBuffer[DTYPE]
+
+    def __init__(out self, ctx: DeviceContext, values: List[Float32]) raises:
+        self.data = ctx.enqueue_create_buffer[DTYPE](len(values))
+        with self.data.map_to_host() as host:
+            for i in range(len(values)):
+                host[i] = values[i]
+        self.grad = zeros_like(ctx, self.data)
+
+    def __init__(out self, ctx: DeviceContext, size: Int) raises:
+        """Values to be filled in, and a zero gradient."""
+        self.data = ctx.enqueue_create_buffer[DTYPE](size)
+        self.grad = zeros_like(ctx, self.data)
+
+
+def zeros_like(
+    ctx: DeviceContext, buf: DeviceBuffer[DTYPE]
+) raises -> DeviceBuffer[DTYPE]:
+    var zeros = ctx.enqueue_create_buffer[DTYPE](len(buf))
+    zeros.enqueue_fill(0.0)
+    return zeros^
+
+
+@fieldwise_init
+struct ParamGroup(Copyable, Movable):
+    """A parameter and its learning rate, which may change between steps."""
+
+    var param: Parameter
+    var lr: Float64
+
+
+struct Adam(Movable):
+    """`torch.optim.Adam`, with one parameter per group."""
+
+    var param_groups: List[ParamGroup]
+    var betas: Tuple[Float64, Float64]
+    var eps: Float64
+    var step_count: Int
+    var exp_avg: List[DeviceBuffer[DTYPE]]
+    var exp_avg_sq: List[DeviceBuffer[DTYPE]]
+
+    def __init__(
+        out self,
+        ctx: DeviceContext,
+        var param_groups: List[ParamGroup],
+        betas: Tuple[Float64, Float64] = (0.9, 0.999),
+        eps: Float64 = 1e-8,
+    ) raises:
+        self.betas = betas
+        self.eps = eps
+        self.step_count = 0
+        self.exp_avg = []
+        self.exp_avg_sq = []
+        for group in param_groups:
+            self.exp_avg.append(zeros_like(ctx, group.param.data))
+            self.exp_avg_sq.append(zeros_like(ctx, group.param.data))
+        self.param_groups = param_groups^
+
+    def zero_grad(self) raises:
+        for group in self.param_groups:
+            group.param.grad.enqueue_fill(0.0)
+
+    def step(mut self, ctx: DeviceContext) raises:
+        """Enqueue one update of every parameter from its gradient."""
+        self.step_count += 1
+        var beta1, beta2 = self.betas
+        var bias_correction1 = 1.0 - beta1**self.step_count
+        var bias_correction2 = 1.0 - beta2**self.step_count
+        for i in range(len(self.param_groups)):
+            ref group = self.param_groups[i]
+            var size = len(group.param.data)
+            ctx.enqueue_function[adam_update](
+                TileTensor(group.param.data, row_major(size)),
+                TileTensor(group.param.grad, row_major(size)).as_imm(),
+                TileTensor(self.exp_avg[i], row_major(size)),
+                TileTensor(self.exp_avg_sq[i], row_major(size)),
+                Float32(1.0 - beta1),
+                Float32(1.0 - beta2),
+                Float32(group.lr / bias_correction1),
+                Float32(sqrt(bias_correction2)),
+                Float32(self.eps),
+                grid_dim=ceildiv(size, TPB),
+                block_dim=TPB,
+            )
+
+
+def adam_update(
+    param: MutTileTensor[DTYPE, LayoutN, MutUnsafeUntrackedOrigin],
+    grad: ImmTileTensor[DTYPE, LayoutN, ImmUnsafeUntrackedOrigin],
+    exp_avg: MutTileTensor[DTYPE, LayoutN, MutUnsafeUntrackedOrigin],
+    exp_avg_sq: MutTileTensor[DTYPE, LayoutN, MutUnsafeUntrackedOrigin],
+    one_minus_beta1: Float32,
+    one_minus_beta2: Float32,
+    step_size: Float32,
+    bias_correction2_sqrt: Float32,
+    eps: Float32,
+):
+    comptime assert param.flat_rank == 1
+    comptime assert grad.flat_rank == 1
+    comptime assert exp_avg.flat_rank == 1
+    comptime assert exp_avg_sq.flat_rank == 1
+    var i = global_idx.x
+    if i >= Int(param.dim[0]()):
+        return
+    var g: Float32 = grad[i]
+    # Moving averages. 1 - beta comes from the host because float32 loses
+    # digits in that subtraction.
+    exp_avg[i] += one_minus_beta1 * (g - exp_avg[i])
+    exp_avg_sq[i] += one_minus_beta2 * (g * g - exp_avg_sq[i])
+    var m: Float32 = exp_avg[i]
+    var v: Float32 = exp_avg_sq[i]
+    param[i] -= step_size * m / (sqrt(v) / bias_correction2_sqrt + eps)
+
+
+def exponential_lr(
+    step: Int, lr_init: Float64, lr_final: Float64, max_steps: Int
+) -> Float64:
+    """Decay from `lr_init` to `lr_final` by the same factor every step."""
+    var t = min(Float64(step) / Float64(max_steps), 1.0)
+    return exp((1.0 - t) * log(lr_init) + t * log(lr_final))
