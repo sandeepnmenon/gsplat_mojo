@@ -1,145 +1,245 @@
-"""Host-side reference for the ray/gaussian intersection.
+"""Serial float64 reference for EWA projection and compositing.
 
-Deliberately written with plain scalars, straight from the definitions, so it
-shares no code with the kernel's `Mat3`/`Vec3` path and can independently
-catch an error in `quat_to_rotmat`, `transpose` or `matmul3x3`.
+Written from the definitions with plain scalars: covariance R S^2 R^T, then
+J Sigma J^T, then an explicit 2x2 inverse. It shares no code with the kernels,
+which reach the same ellipse without forming a 3D covariance.
 """
 
+from std.math import ceil, exp, sqrt
 
-def _ref_rho2(
-    mx: Float32,
-    my: Float32,
-    mz: Float32,
-    qx: Float32,
-    qy: Float32,
-    qz: Float32,
-    qw: Float32,
-    sx: Float32,
-    sy: Float32,
-    sz: Float32,
-    ox: Float32,
-    oy: Float32,
-    oz: Float32,
-    dx: Float32,
-    dy: Float32,
-    dz: Float32,
-) -> Tuple[Float32, Float32]:
-    """Host reference for the ray/gaussian intersection.
+from device_scene import Image
+from scene import HostScene
 
-    Deliberately written out with plain scalars, straight from the
-    definitions, so it shares no code with the kernel's Mat3/Vec3 path and
-    can catch an error in `quat_to_rotmat`, `transpose` or `matmul3x3`.
-    Returns `(rho^2, t_star)`.
+comptime Matrix3 = SIMD[DType.float64, 16]  # row-major, lanes 0..8
+
+
+@fieldwise_init
+struct RefSplat(Copyable, Movable):
+    """A gaussian projected to pixels, with its 2D covariance."""
+
+    var x: Float64
+    var y: Float64
+    var z: Float64
+    var var_x: Float64
+    var cov_xy: Float64
+    var var_y: Float64
+
+    def falloff(self, px: Float64, py: Float64) -> Float64:
+        var dx = px - self.x
+        var dy = py - self.y
+        var det = self.var_x * self.var_y - self.cov_xy * self.cov_xy
+        var dist2 = (
+            self.var_y * dx * dx
+            - 2.0 * self.cov_xy * dx * dy
+            + self.var_x * dy * dy
+        ) / det
+        return exp(-0.5 * dist2)
+
+
+def _product(a: Matrix3, b: Matrix3, transpose_b: Bool) -> Matrix3:
+    var out = Matrix3(0.0)
+    for r in range(3):
+        for c in range(3):
+            for k in range(3):
+                var entry = b[c * 3 + k] if transpose_b else b[k * 3 + c]
+                out[r * 3 + c] += a[r * 3 + k] * entry
+    return out
+
+
+def project_splat(
+    scene: HostScene,
+    g: Int,
+    view: List[Float32],
+    ks: List[Float32],
+    width: Int,
+    height: Int,
+) -> RefSplat:
+    var x = Float64(scene.quats[g * 4])
+    var y = Float64(scene.quats[g * 4 + 1])
+    var z = Float64(scene.quats[g * 4 + 2])
+    var w = Float64(scene.quats[g * 4 + 3])
+    var rs = Matrix3(0.0)
+    rs[0] = 1.0 - 2.0 * (y * y + z * z)
+    rs[1] = 2.0 * (x * y - z * w)
+    rs[2] = 2.0 * (x * z + y * w)
+    rs[3] = 2.0 * (x * y + z * w)
+    rs[4] = 1.0 - 2.0 * (x * x + z * z)
+    rs[5] = 2.0 * (y * z - x * w)
+    rs[6] = 2.0 * (x * z - y * w)
+    rs[7] = 2.0 * (y * z + x * w)
+    rs[8] = 1.0 - 2.0 * (x * x + y * y)
+    var rot = Matrix3(0.0)
+    var cam = SIMD[DType.float64, 4](0.0)
+    for r in range(3):
+        cam[r] = Float64(view[r * 4 + 3])
+        for c in range(3):
+            rs[r * 3 + c] *= Float64(scene.scales[g * 3 + c])
+            rot[r * 3 + c] = Float64(view[r * 4 + c])
+            cam[r] += rot[r * 3 + c] * Float64(scene.means[g * 3 + c])
+    var cov_world = _product(rs, rs, True)
+    var cov = _product(_product(rot, cov_world, False), rot, True)
+
+    var fx = Float64(ks[0])
+    var cx = Float64(ks[2])
+    var fy = Float64(ks[4])
+    var cy = Float64(ks[5])
+    # The Jacobian follows the centre only to 30% of a half-image past the edge.
+    var tx = cam[0] / cam[2]
+    var ty = cam[1] / cam[2]
+    var margin_x = 0.3 * 0.5 * Float64(width) / fx
+    var margin_y = 0.3 * 0.5 * Float64(height) / fy
+    var jx = max(tx, -cx / fx - margin_x)
+    jx = min(jx, (Float64(width) - cx) / fx + margin_x)
+    var jy = max(ty, -cy / fy - margin_y)
+    jy = min(jy, (Float64(height) - cy) / fy + margin_y)
+    var j00 = fx / cam[2]
+    var j02 = -fx * jx / cam[2]
+    var j11 = fy / cam[2]
+    var j12 = -fy * jy / cam[2]
+    return RefSplat(
+        x=fx * tx + cx,
+        y=fy * ty + cy,
+        z=cam[2],
+        var_x=j00 * j00 * cov[0]
+        + 2.0 * j00 * j02 * cov[2]
+        + j02 * j02 * cov[8]
+        + 0.3,
+        cov_xy=j00 * j11 * cov[1]
+        + j00 * j12 * cov[2]
+        + j02 * j11 * cov[7]
+        + j02 * j12 * cov[8],
+        var_y=j11 * j11 * cov[4]
+        + 2.0 * j11 * j12 * cov[5]
+        + j12 * j12 * cov[8]
+        + 0.3,
+    )
+
+
+struct HostImage(Movable):
+    """A float64 render, and which of its pixels a rounding error could flip.
+
+    Compositing has two cutoffs: alpha below 1/255 is skipped, and a pixel stops
+    at transmittance 1e-4. A pixel is `ambiguous` if it came so close to either
+    that a float32 renderer may decide the other way.
     """
-    # Rotation matrix for the quaternion (x, y, z, w).
-    var r00 = 1.0 - 2.0 * (qy * qy + qz * qz)
-    var r01 = 2.0 * (qx * qy - qz * qw)
-    var r02 = 2.0 * (qx * qz + qy * qw)
-    var r10 = 2.0 * (qx * qy + qz * qw)
-    var r11 = 1.0 - 2.0 * (qx * qx + qz * qz)
-    var r12 = 2.0 * (qy * qz - qx * qw)
-    var r20 = 2.0 * (qx * qz - qy * qw)
-    var r21 = 2.0 * (qy * qz + qx * qw)
-    var r22 = 1.0 - 2.0 * (qx * qx + qy * qy)
 
-    # M = S^-1 R^T, i.e. M[r][c] = R[c][r] / s[r].
-    var m00 = r00 / sx
-    var m01 = r10 / sx
-    var m02 = r20 / sx
-    var m10 = r01 / sy
-    var m11 = r11 / sy
-    var m12 = r21 / sy
-    var m20 = r02 / sz
-    var m21 = r12 / sz
-    var m22 = r22 / sz
+    var width: Int
+    var height: Int
+    var colors: List[Float64]
+    var alphas: List[Float64]
+    var ambiguous: List[Bool]
 
-    var ex = ox - mx
-    var ey = oy - my
-    var ez = oz - mz
+    def __init__(
+        out self,
+        scene: HostScene,
+        view: List[Float32],
+        ks: List[Float32],
+        width: Int,
+        height: Int,
+        background: List[Float32],
+    ):
+        self.width = width
+        self.height = height
+        self.colors = List[Float64](length=width * height * 3, fill=0.0)
+        self.alphas = List[Float64](length=width * height, fill=0.0)
+        self.ambiguous = List[Bool](length=width * height, fill=False)
+        var transmittance = List[Float64](length=width * height, fill=1.0)
+        var done = List[Bool](length=width * height, fill=False)
 
-    var og0 = m00 * ex + m01 * ey + m02 * ez
-    var og1 = m10 * ex + m11 * ey + m12 * ez
-    var og2 = m20 * ex + m21 * ey + m22 * ez
+        var splats: List[RefSplat] = []
+        var order: List[UInt64] = []
+        for g in range(len(scene.opacities)):
+            splats.append(project_splat(scene, g, view, ks, width, height))
+            # Depth in float32, ties by index. Splats closer together than its
+            # rounding error have no right order, only the renderer's.
+            var z = view[8] * scene.means[g * 3]
+            z += view[9] * scene.means[g * 3 + 1]
+            z += view[10] * scene.means[g * 3 + 2]
+            z += view[11]
+            if z >= 0.2:
+                order.append(
+                    (UInt64(z.to_bits[DType.uint32]()) << 32) | UInt64(g)
+                )
+        sort(order)
 
-    var dg0 = m00 * dx + m01 * dy + m02 * dz
-    var dg1 = m10 * dx + m11 * dy + m12 * dz
-    var dg2 = m20 * dx + m21 * dy + m22 * dz
+        for key in order:
+            var g = Int(key & 0xFFFFFFFF)
+            ref splat = splats[g]
+            var opacity = Float64(scene.opacities[g])
+            # Wider than the 3.33 sigma at which opacity 1 reaches 1/255.
+            var rx = 3.6 * sqrt(splat.var_x) + 1.0
+            var ry = 3.6 * sqrt(splat.var_y) + 1.0
+            var x0 = Int((splat.x - rx).clamp(0.0, Float64(width)))
+            var x1 = Int(ceil(splat.x + rx).clamp(0.0, Float64(width)))
+            var y0 = Int((splat.y - ry).clamp(0.0, Float64(height)))
+            var y1 = Int(ceil(splat.y + ry).clamp(0.0, Float64(height)))
+            for y in range(y0, y1):
+                for x in range(x0, x1):
+                    var p = y * width + x
+                    if done[p]:
+                        continue
+                    var alpha = opacity * splat.falloff(
+                        Float64(x) + 0.5, Float64(y) + 0.5
+                    )
+                    if abs(alpha * 255.0 - 1.0) < 1e-3:
+                        self.ambiguous[p] = True
+                    if alpha < 1.0 / 255.0:
+                        continue
+                    alpha = min(alpha, 0.99)
+                    var next = transmittance[p] * (1.0 - alpha)
+                    if abs(next * 1e4 - 1.0) < 1e-2:
+                        self.ambiguous[p] = True
+                    if next <= 1e-4:
+                        done[p] = True
+                        continue
+                    for k in range(3):
+                        self.colors[p * 3 + k] += (
+                            alpha
+                            * transmittance[p]
+                            * Float64(scene.colors[g * 3 + k])
+                        )
+                    transmittance[p] = next
+        for p in range(width * height):
+            self.alphas[p] = 1.0 - transmittance[p]
+            for k in range(3):
+                self.colors[p * 3 + k] += transmittance[p] * Float64(
+                    background[k]
+                )
 
-    var dd = dg0 * dg0 + dg1 * dg1 + dg2 * dg2
-    if dd <= 1e-20:
-        return (Float32(0.0), Float32(-1.0))
+    def check(self, name: String, image: Image, tolerance: Float64) raises:
+        """Raise unless the first camera of `image` matches at every pixel.
 
-    var t_star = -(og0 * dg0 + og1 * dg1 + og2 * dg2) / dd
-    var p0 = og0 + t_star * dg0
-    var p1 = og1 + t_star * dg1
-    var p2 = og2 + t_star * dg2
-    return (p0 * p0 + p1 * p1 + p2 * p2, t_star)
-
-
-def _ref_rho2_f64(
-    mx: Float64,
-    my: Float64,
-    mz: Float64,
-    qx: Float64,
-    qy: Float64,
-    qz: Float64,
-    qw: Float64,
-    sx: Float64,
-    sy: Float64,
-    sz: Float64,
-    ox: Float64,
-    oy: Float64,
-    oz: Float64,
-    dx: Float64,
-    dy: Float64,
-    dz: Float64,
-) -> Tuple[Float64, Float64]:
-    """Float64 twin of `_ref_rho2`, used to size the float32 noise floor.
-
-    The ray/gaussian intersection ends in `p = og + t_star * dg`, where both
-    terms are large and nearly cancel whenever a gaussian is small relative to
-    its distance from the camera. That cancellation costs several digits, so
-    a float32 evaluation carries real uncertainty; comparing against this
-    tells us how much.
-    """
-    var r00 = 1.0 - 2.0 * (qy * qy + qz * qz)
-    var r01 = 2.0 * (qx * qy - qz * qw)
-    var r02 = 2.0 * (qx * qz + qy * qw)
-    var r10 = 2.0 * (qx * qy + qz * qw)
-    var r11 = 1.0 - 2.0 * (qx * qx + qz * qz)
-    var r12 = 2.0 * (qy * qz - qx * qw)
-    var r20 = 2.0 * (qx * qz - qy * qw)
-    var r21 = 2.0 * (qy * qz + qx * qw)
-    var r22 = 1.0 - 2.0 * (qx * qx + qy * qy)
-
-    var m00 = r00 / sx
-    var m01 = r10 / sx
-    var m02 = r20 / sx
-    var m10 = r01 / sy
-    var m11 = r11 / sy
-    var m12 = r21 / sy
-    var m20 = r02 / sz
-    var m21 = r12 / sz
-    var m22 = r22 / sz
-
-    var ex = ox - mx
-    var ey = oy - my
-    var ez = oz - mz
-
-    var og0 = m00 * ex + m01 * ey + m02 * ez
-    var og1 = m10 * ex + m11 * ey + m12 * ez
-    var og2 = m20 * ex + m21 * ey + m22 * ez
-
-    var dg0 = m00 * dx + m01 * dy + m02 * dz
-    var dg1 = m10 * dx + m11 * dy + m12 * dz
-    var dg2 = m20 * dx + m21 * dy + m22 * dz
-
-    var dd = dg0 * dg0 + dg1 * dg1 + dg2 * dg2
-    if dd <= 1e-40:
-        return (Float64(0.0), Float64(-1.0))
-
-    var t_star = -(og0 * dg0 + og1 * dg1 + og2 * dg2) / dd
-    var p0 = og0 + t_star * dg0
-    var p1 = og1 + t_star * dg1
-    var p2 = og2 + t_star * dg2
-    return (p0 * p0 + p1 * p1 + p2 * p2, t_star)
+        An ambiguous pixel may be off by one skipped or extra gaussian: 1/255
+        at the alpha cutoff, and the 1% left before saturation at the other.
+        """
+        var worst: Float64 = 0.0
+        var worst_ambiguous: Float64 = 0.0
+        var n_ambiguous = 0
+        var n_off = 0
+        var lit = 0
+        for p in range(self.width * self.height):
+            var error = abs(Float64(image.alphas[p]) - self.alphas[p])
+            for k in range(3):
+                error = max(
+                    error,
+                    abs(
+                        Float64(image.colors[p * 3 + k])
+                        - self.colors[p * 3 + k]
+                    ),
+                )
+            lit += Int(self.alphas[p] > 0.0)
+            if self.ambiguous[p]:
+                n_ambiguous += 1
+                worst_ambiguous = max(worst_ambiguous, error)
+            else:
+                worst = max(worst, error)
+                n_off += Int(error > tolerance)
+        print(
+            t"  {name}: {lit} px lit | max error {Float32(worst)} |"
+            t" {n_ambiguous} px on a cutoff, max error"
+            t" {Float32(worst_ambiguous)}"
+        )
+        if lit == 0:
+            raise Error(t"FAIL: {name}: the reference image is empty")
+        if n_off > 0 or worst_ambiguous > 0.011:
+            raise Error(t"FAIL: {name}: {n_off} pixels over {tolerance}")

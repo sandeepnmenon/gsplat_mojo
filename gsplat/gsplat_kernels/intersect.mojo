@@ -1,21 +1,16 @@
-"""Tile/gaussian intersection and depth sort.
+"""EWA projection, tile binning and depth sort.
 
-Produces what the rasterizer consumes: for every tile, the gaussians that may
-touch it, front to back. All of it runs on the device except one count, read
-back to size the sort:
+Produces what the rasterizer consumes: every gaussian as a 2D ellipse on
+screen, and for every tile the gaussians that may touch it, front to back. All
+of it runs on the device except one count, read back to size the sort:
 
-  1. `project_and_count`  project each gaussian, bound its screen footprint,
-                          clip that to the tile grid, count covered tiles
+  1. `project_and_count`  project each gaussian to an ellipse, bound it, clip
+                          the bound to the tile grid, count covered tiles
   2. `PrefixSum`          per-gaussian write offset into the flat list
   3. `emit_isects`        write one (key, gaussian) pair per covered tile,
                           key = (tile << 32) | float_bits(depth)
   4. `radix_sort_pairs`   groups by tile, depth-ordered within a tile
   5. `write_tile_offsets` run-boundary scan over the sorted keys
-
-The footprint bound in step 1 is the usual EWA projection of the 3D
-covariance -- it is used *only* to decide which tiles to visit. Shading still
-uses the exact ray/gaussian intersection in `rasterize.mojo`, so the bound only
-has to be conservative, never exact.
 """
 
 from std.bit import bit_width
@@ -30,12 +25,15 @@ from gsplat_kernels.config import (
     IDTYPE,
     KDTYPE,
     MIN_ALPHA,
+    SPLAT_BLUR,
     TILE,
     TPB,
     Z_NEAR,
     LayoutC33,
     LayoutC44,
     LayoutCN,
+    LayoutCN2,
+    LayoutCN3,
     LayoutCN4,
     LayoutN,
     LayoutN3,
@@ -43,18 +41,13 @@ from gsplat_kernels.config import (
 )
 from gsplat_kernels.scan import PrefixSum
 from gsplat_kernels.sort import radix_sort_pairs
-from gsplat_kernels.utils_t import (
-    Mat3,
-    load_pose,
-    matmul3x3,
-    quat_to_rotmat,
-    transpose,
-)
+from gsplat_kernels.utils_t import load_pose, matmul3x3, quat_to_rotmat
 from gsplat_kernels.vec import Vec3, Vec4
 
-# Dilation added to the projected 2D covariance, as in 3DGS. It only grows
-# the bound, so culling stays conservative.
-comptime SPLAT_DILATION: Float32 = 0.3
+# How far past the image edge a gaussian's centre may lie before its Jacobian
+# stops following it, as a fraction of the half-width. The linear approximation
+# degenerates out there and would smear huge splats across the view.
+comptime JACOBIAN_MARGIN: Float32 = 0.3
 
 
 def _cutoff_sigma(opacity: Float32) -> Float32:
@@ -77,25 +70,31 @@ def project_and_count(
     opacities: ImmTileTensor[DTYPE, LayoutCN, ImmUnsafeUntrackedOrigin],
     viewmats: ImmTileTensor[DTYPE, LayoutC44, ImmUnsafeUntrackedOrigin],
     ks: ImmTileTensor[DTYPE, LayoutC33, ImmUnsafeUntrackedOrigin],
+    means2d: MutTileTensor[DTYPE, LayoutCN2, MutUnsafeUntrackedOrigin],
+    ellipses: MutTileTensor[DTYPE, LayoutCN3, MutUnsafeUntrackedOrigin],
+    depths: MutTileTensor[DTYPE, LayoutCN, MutUnsafeUntrackedOrigin],
     counts: MutTileTensor[IDTYPE, LayoutCN, MutUnsafeUntrackedOrigin],
     bboxes: MutTileTensor[IDTYPE, LayoutCN4, MutUnsafeUntrackedOrigin],
-    depths: MutTileTensor[DTYPE, LayoutCN, MutUnsafeUntrackedOrigin],
-    n_tiles_x: Int32,
-    n_tiles_y: Int32,
+    image_width: Int32,
+    image_height: Int32,
 ):
-    """Count the tiles each gaussian may touch.
+    """Project each gaussian to a 2D one, and count the tiles it may touch.
 
-    `bboxes` is the half-open tile range (x0, y0, x1, y1). It and `depths` are
-    only written for gaussians with a non-zero count.
+    `means2d` is in pixels, `ellipses` holds the 2D covariance in the form the
+    rasterizer evaluates (see `rasterize.mojo`), and `bboxes` is the half-open
+    tile range (x0, y0, x1, y1). Only `counts` is written for a gaussian that
+    touches no tile.
     """
     comptime assert means.flat_rank == 2
     comptime assert quats.flat_rank == 2
     comptime assert scales.flat_rank == 2
     comptime assert opacities.flat_rank == 2
     comptime assert ks.flat_rank == 3
+    comptime assert means2d.flat_rank == 3
+    comptime assert ellipses.flat_rank == 3
+    comptime assert depths.flat_rank == 2
     comptime assert counts.flat_rank == 2
     comptime assert bboxes.flat_rank == 3
-    comptime assert depths.flat_rank == 2
 
     var g = global_idx.x
     var cid = block_idx.y
@@ -117,69 +116,74 @@ def project_and_count(
 
     var fx: Float32 = ks[cid, 0, 0]
     var fy: Float32 = ks[cid, 1, 1]
-    var pcx: Float32 = ks[cid, 0, 2]
-    var pcy: Float32 = ks[cid, 1, 2]
+    var cx: Float32 = ks[cid, 0, 2]
+    var cy: Float32 = ks[cid, 1, 2]
+    var width = Float32(image_width)
+    var height = Float32(image_height)
 
-    # World covariance Sigma = R S^2 R^T, then rotated into camera space.
-    var rot = quat_to_rotmat(
-        Vec4(quats[g, 0], quats[g, 1], quats[g, 2], quats[g, 3])
+    # The projection's Jacobian at the mean is [[fx/z, 0, -fx*tx/z],
+    # [0, fy/z, -fy*ty/z]] for the ray slope (tx, ty), held near the view.
+    var inv_z = 1.0 / z
+    var slope_x = pc[0] * inv_z
+    var slope_y = pc[1] * inv_z
+    comptime margin = 0.5 * JACOBIAN_MARGIN
+    var tx = slope_x.clamp(
+        -(cx + margin * width) / fx, (width - cx + margin * width) / fx
+    )
+    var ty = slope_y.clamp(
+        -(cy + margin * height) / fy, (height - cy + margin * height) / fy
+    )
+
+    # Rows of M = J * R_cam * S, so that the 2D covariance is M M^T.
+    var axes = matmul3x3(
+        pose.rotation,
+        quat_to_rotmat(
+            Vec4(quats[g, 0], quats[g, 1], quats[g, 2], quats[g, 3])
+        ),
     )
     var s = Vec3(scales[g, 0], scales[g, 1], scales[g, 2])
-    var ssq = Mat3.diagonal(s[0] * s[0], s[1] * s[1], s[2] * s[2])
-    var cov_world = matmul3x3(matmul3x3(rot, ssq), transpose(rot))
-    var cov_cam = matmul3x3(
-        matmul3x3(pose.rotation, cov_world), transpose(pose.rotation)
-    )
+    var m0 = (axes.row(0) - axes.row(2) * tx) * s * (fx * inv_z)
+    var m1 = (axes.row(1) - axes.row(2) * ty) * s * (fy * inv_z)
+    var var_x = m0.dot(m0)
+    var var_y = m1.dot(m1)
+    var cov_xy = m0.dot(m1)
 
-    # Perspective Jacobian at pc, as a 2x3.
-    var inv_z = 1.0 / z
-    var inv_z2 = inv_z * inv_z
-    var j00 = fx * inv_z
-    var j02 = -fx * pc[0] * inv_z2
-    var j11 = fy * inv_z
-    var j12 = -fy * pc[1] * inv_z2
+    # det(M M^T) is |m0 x m1|^2. Unlike var_x * var_y - cov_xy^2 it cannot
+    # cancel to zero or below for a long thin splat, and the blur then keeps
+    # the determinant away from zero.
+    var normal = m0.cross(m1)
+    var det = normal.dot(normal) + SPLAT_BLUR * (var_x + var_y + SPLAT_BLUR)
+    var_x += SPLAT_BLUR
+    var_y += SPLAT_BLUR
 
-    # Sigma_2D = J Sigma_cam J^T.
-    var jr0 = Vec3(j00, 0.0, j02)
-    var jr1 = Vec3(0.0, j11, j12)
-    var t0 = cov_cam * jr0  # Sigma_cam is symmetric, so this is J row times it
-    var t1 = cov_cam * jr1
-    var a = jr0.dot(t0) + SPLAT_DILATION
-    var b = jr0.dot(t1)
-    var c2 = jr1.dot(t1) + SPLAT_DILATION
-
-    # Largest eigenvalue of [[a, b], [b, c2]].
-    var mid = 0.5 * (a + c2)
-    var det = a * c2 - b * b
-    var disc = mid * mid - det
-    if disc < 0.0:
-        disc = 0.0
-    var lambda_max = mid + sqrt(disc)
-    if lambda_max <= 0.0:
-        return
-    var radius = kappa * sqrt(lambda_max)
-
-    var sx = fx * pc[0] * inv_z + pcx
-    var sy = fy * pc[1] * inv_z + pcy
-
-    # Half-open tile bounds, clipped to the grid while still in float, since a
-    # gaussian near the camera can project beyond the integer range.
+    # Tight box around the ellipse where alpha reaches MIN_ALPHA, clipped to
+    # the grid while still in float, since a gaussian near the camera can
+    # project beyond the integer range.
+    var u = fx * slope_x + cx
+    var v = fy * slope_y + cy
+    var radius_x = ceil(kappa * sqrt(var_x))
+    var radius_y = ceil(kappa * sqrt(var_y))
     comptime tile = Float32(TILE)
-    var x_max = Float32(n_tiles_x)
-    var y_max = Float32(n_tiles_y)
-    var x0 = Int32(((sx - radius) / tile).clamp(0.0, x_max))
-    var y0 = Int32(((sy - radius) / tile).clamp(0.0, y_max))
-    var x1 = Int32(ceil((sx + radius) / tile).clamp(0.0, x_max))
-    var y1 = Int32(ceil((sy + radius) / tile).clamp(0.0, y_max))
+    var x_max = ceil(width / tile)
+    var y_max = ceil(height / tile)
+    var x0 = Int32(((u - radius_x) / tile).clamp(0.0, x_max))
+    var y0 = Int32(((v - radius_y) / tile).clamp(0.0, y_max))
+    var x1 = Int32(ceil((u + radius_x) / tile).clamp(0.0, x_max))
+    var y1 = Int32(ceil((v + radius_y) / tile).clamp(0.0, y_max))
     if x1 <= x0 or y1 <= y0:
         return  # entirely off screen
 
+    means2d[cid, g, 0] = u
+    means2d[cid, g, 1] = v
+    ellipses[cid, g, 0] = cov_xy / var_y
+    ellipses[cid, g, 1] = var_y / det
+    ellipses[cid, g, 2] = 1.0 / var_y
+    depths[cid, g] = z
     counts[cid, g] = (x1 - x0) * (y1 - y0)
     bboxes[cid, g, 0] = x0
     bboxes[cid, g, 1] = y0
     bboxes[cid, g, 2] = x1
     bboxes[cid, g, 3] = y1
-    depths[cid, g] = z
 
 
 def emit_isects(
@@ -241,12 +245,15 @@ def write_tile_offsets(
 
 @fieldwise_init
 struct TileBins(Movable):
-    """Depth-sorted gaussians per tile, over all cameras.
+    """Projected gaussians, and a depth-sorted list of them per tile.
 
     Tile `t = (camera * n_tiles_y + ty) * n_tiles_x + tx` owns the entries
     `tile_offsets[t]` up to `tile_offsets[t + 1]` of `ids`.
     """
 
+    var means2d: DeviceBuffer[DTYPE]  # [C, N, 2], pixels
+    # [C, N, 3]: (shear, 1 / var_x_given_y, 1 / var_y), see rasterize.mojo.
+    var ellipses: DeviceBuffer[DTYPE]
     var n_isects: Int
     var n_tiles_x: Int
     var n_tiles_y: Int
@@ -266,7 +273,7 @@ def bin_gaussians(
     image_width: Int,
     image_height: Int,
 ) raises -> TileBins:
-    """List the gaussians touching each tile, front to back.
+    """Project the gaussians and list those touching each tile, front to back.
 
     Waits for the device once, to learn how many intersections there are.
     """
@@ -280,6 +287,8 @@ def bin_gaussians(
     if max(n_cameras * n, n_tiles) >= Int(COUNT_MAX):
         raise Error("bin_gaussians: gaussians or tiles exceed the int32 range")
 
+    var means2d = ctx.enqueue_create_buffer[DTYPE](n_cameras * n * 2)
+    var ellipses = ctx.enqueue_create_buffer[DTYPE](n_cameras * n * 3)
     var counts = ctx.enqueue_create_buffer[IDTYPE](n_cameras * n)
     var offsets = ctx.enqueue_create_buffer[IDTYPE](n_cameras * n)
     var bboxes = ctx.enqueue_create_buffer[IDTYPE](n_cameras * n * 4)
@@ -291,11 +300,13 @@ def bin_gaussians(
         opacities,
         viewmats,
         ks,
+        TileTensor(means2d, row_major(n_cameras, n, Idx[2])),
+        TileTensor(ellipses, row_major(n_cameras, n, Idx[3])),
+        TileTensor(depths, row_major(n_cameras, n)),
         TileTensor(counts, row_major(n_cameras, n)),
         TileTensor(bboxes, row_major(n_cameras, n, Idx[4])),
-        TileTensor(depths, row_major(n_cameras, n)),
-        Int32(n_tiles_x),
-        Int32(n_tiles_y),
+        Int32(image_width),
+        Int32(image_height),
         grid_dim=(ceildiv(n, TPB), n_cameras),
         block_dim=TPB,
     )
@@ -329,6 +340,8 @@ def bin_gaussians(
             block_dim=TPB,
         )
     return TileBins(
+        means2d=means2d^,
+        ellipses=ellipses^,
         n_isects=n_isects,
         n_tiles_x=n_tiles_x,
         n_tiles_y=n_tiles_y,

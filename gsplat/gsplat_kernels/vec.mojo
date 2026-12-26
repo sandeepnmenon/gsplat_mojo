@@ -155,9 +155,6 @@ struct Vec4(Copyable, ImplicitlyCopyable, Movable, Writable):
     def w(self) -> Float32:
         return self.e[3]
 
-    def xyz(self) -> Vec3:
-        return Vec3(self.e[0], self.e[1], self.e[2])
-
     def length(self) -> Float32:
         return sqrt(self.length_squared())
 

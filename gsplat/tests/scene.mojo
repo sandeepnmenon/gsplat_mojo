@@ -7,7 +7,7 @@ reproducible.
 
 from std.math import cos, sin, sqrt
 
-from gsplat_kernels.vec import Vec3
+from gsplat_kernels.vec import Vec3, Vec4
 
 comptime GOLDEN_ANGLE: Float32 = 2.399963  # spreads points evenly on a disc
 
@@ -166,11 +166,29 @@ struct HostScene(Movable):
         opacity: Float32,
         color: Vec3,
     ):
+        self.add(
+            mean,
+            Vec4(0.0, 0.0, 0.0, 1.0),
+            Vec3(scale, scale, scale),
+            opacity,
+            color,
+        )
+
+    def add(
+        mut self,
+        mean: Vec3,
+        quat: Vec4,
+        scale: Vec3,
+        opacity: Float32,
+        color: Vec3,
+    ):
+        """Append one gaussian; `quat` is (x, y, z, w) of any length."""
         for a in range(3):
             self.means.append(mean[a])
-            self.scales.append(scale)
+            self.scales.append(scale[a])
             self.colors.append(color[a])
-        self.quats.extend([Float32(0.0), 0.0, 0.0, 1.0])
+        for a in range(4):
+            self.quats.append(quat[a] / quat.length())
         self.opacities.append(opacity)
 
 

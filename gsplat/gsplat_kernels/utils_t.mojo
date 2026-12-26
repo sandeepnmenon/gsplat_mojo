@@ -28,27 +28,8 @@ struct Mat3(Copyable, ImplicitlyCopyable, Movable, Writable):
     def __setitem__(mut self, r: Int, c: Int, value: Float32):
         self.m[r * 3 + c] = value
 
-    @staticmethod
-    def identity() -> Self:
-        var out = Self()
-        out[0, 0] = 1.0
-        out[1, 1] = 1.0
-        out[2, 2] = 1.0
-        return out
-
-    @staticmethod
-    def diagonal(d0: Float32, d1: Float32, d2: Float32) -> Self:
-        var out = Self()
-        out[0, 0] = d0
-        out[1, 1] = d1
-        out[2, 2] = d2
-        return out
-
     def row(self, r: Int) -> Vec3:
         return Vec3(self[r, 0], self[r, 1], self[r, 2])
-
-    def col(self, c: Int) -> Vec3:
-        return Vec3(self[0, c], self[1, c], self[2, c])
 
     def __mul__(self, v: Vec3) -> Vec3:
         """Matrix-vector product."""
