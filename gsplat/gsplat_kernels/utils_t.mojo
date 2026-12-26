@@ -22,6 +22,13 @@ struct Mat3(Copyable, ImplicitlyCopyable, Movable, Writable):
     def __init__(out self):
         self.m = SIMD[DTYPE, 16](0.0)
 
+    def __init__(out self, row0: Vec3, row1: Vec3, row2: Vec3):
+        self = Self()
+        comptime for c in range(3):
+            self[0, c] = row0[c]
+            self[1, c] = row1[c]
+            self[2, c] = row2[c]
+
     def __getitem__(self, r: Int, c: Int) -> Float32:
         return self.m[r * 3 + c]
 
@@ -30,6 +37,9 @@ struct Mat3(Copyable, ImplicitlyCopyable, Movable, Writable):
 
     def row(self, r: Int) -> Vec3:
         return Vec3(self[r, 0], self[r, 1], self[r, 2])
+
+    def __iadd__(mut self, rhs: Self):
+        self.m += rhs.m
 
     def __mul__(self, v: Vec3) -> Vec3:
         """Matrix-vector product."""
@@ -61,6 +71,32 @@ def quat_to_rotmat(q: Vec4) -> Mat3:
     mat[2, 1] = 2.0 * (q1 * q2 + q0 * q3)
     mat[2, 2] = 1.0 - 2.0 * (q0 * q0 + q1 * q1)
     return mat
+
+
+def quat_to_rotmat_backward(quat: Vec4, d_mat: Mat3) -> Vec4:
+    """Gradient of a quaternion, given that of its rotation matrix.
+
+    The matrix is that of `quat` normalized, so `quat` may have any length and
+    the gradient never points along it.
+    """
+    var q = quat.unit_vector()
+    var x = q[0]
+    var y = q[1]
+    var z = q[2]
+    var w = q[3]
+    var xy = d_mat[0, 1] + d_mat[1, 0]
+    var xz = d_mat[0, 2] + d_mat[2, 0]
+    var yz = d_mat[1, 2] + d_mat[2, 1]
+    var wx = d_mat[2, 1] - d_mat[1, 2]
+    var wy = d_mat[0, 2] - d_mat[2, 0]
+    var wz = d_mat[1, 0] - d_mat[0, 1]
+    var d = 2.0 * Vec4(
+        y * xy + z * xz + w * wx - 2.0 * x * (d_mat[1, 1] + d_mat[2, 2]),
+        x * xy + z * yz + w * wy - 2.0 * y * (d_mat[0, 0] + d_mat[2, 2]),
+        x * xz + y * yz + w * wz - 2.0 * z * (d_mat[0, 0] + d_mat[1, 1]),
+        x * wx + y * wy + z * wz,
+    )
+    return (d - q * q.dot(d)) / quat.length()
 
 
 def transpose(mat: Mat3) -> Mat3:

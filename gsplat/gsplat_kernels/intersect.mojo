@@ -1,4 +1,4 @@
-"""EWA projection, tile binning and depth sort.
+"""Tile binning and depth sort of the projected gaussians.
 
 Produces what the rasterizer consumes: every gaussian as a 2D ellipse on
 screen, and for every tile the gaussians that may touch it, front to back. All
@@ -25,7 +25,6 @@ from gsplat_kernels.config import (
     IDTYPE,
     KDTYPE,
     MIN_ALPHA,
-    SPLAT_BLUR,
     TILE,
     TPB,
     Z_NEAR,
@@ -39,15 +38,10 @@ from gsplat_kernels.config import (
     LayoutN3,
     LayoutN4,
 )
+from gsplat_kernels.project import Camera, Projection
 from gsplat_kernels.scan import PrefixSum
 from gsplat_kernels.sort import radix_sort_pairs
-from gsplat_kernels.utils_t import load_pose, matmul3x3, quat_to_rotmat
 from gsplat_kernels.vec import Vec3, Vec4
-
-# How far past the image edge a gaussian's centre may lie before its Jacobian
-# stops following it, as a fraction of the half-width. The linear approximation
-# degenerates out there and would smear huge splats across the view.
-comptime JACOBIAN_MARGIN: Float32 = 0.3
 
 
 def _cutoff_sigma(opacity: Float32) -> Float32:
@@ -102,83 +96,43 @@ def project_and_count(
         return
     counts[cid, g] = 0
 
-    # World -> camera.
-    var pose = load_pose(viewmats, cid)
-    var mean = Vec3(means[g, 0], means[g, 1], means[g, 2])
-    var pc = pose.rotation * mean + pose.translation
-    var z = pc[2]
-    if z < Z_NEAR:
+    var cam = Camera(viewmats, ks, cid, image_width, image_height)
+    var center = cam.to_camera(Vec3(means[g, 0], means[g, 1], means[g, 2]))
+    if center[2] < Z_NEAR:
         return  # behind the camera or too close: contributes nothing
 
     var kappa = _cutoff_sigma(opacities[cid, g])
     if kappa <= 0.0:
         return  # too faint to reach MIN_ALPHA anywhere
 
-    var fx: Float32 = ks[cid, 0, 0]
-    var fy: Float32 = ks[cid, 1, 1]
-    var cx: Float32 = ks[cid, 0, 2]
-    var cy: Float32 = ks[cid, 1, 2]
-    var width = Float32(image_width)
-    var height = Float32(image_height)
-
-    # The projection's Jacobian at the mean is [[fx/z, 0, -fx*tx/z],
-    # [0, fy/z, -fy*ty/z]] for the ray slope (tx, ty), held near the view.
-    var inv_z = 1.0 / z
-    var slope_x = pc[0] * inv_z
-    var slope_y = pc[1] * inv_z
-    comptime margin = 0.5 * JACOBIAN_MARGIN
-    var tx = slope_x.clamp(
-        -(cx + margin * width) / fx, (width - cx + margin * width) / fx
+    var p = Projection(
+        cam,
+        center,
+        Vec4(quats[g, 0], quats[g, 1], quats[g, 2], quats[g, 3]),
+        Vec3(scales[g, 0], scales[g, 1], scales[g, 2]),
     )
-    var ty = slope_y.clamp(
-        -(cy + margin * height) / fy, (height - cy + margin * height) / fy
-    )
-
-    # Rows of M = J * R_cam * S, so that the 2D covariance is M M^T.
-    var axes = matmul3x3(
-        pose.rotation,
-        quat_to_rotmat(
-            Vec4(quats[g, 0], quats[g, 1], quats[g, 2], quats[g, 3])
-        ),
-    )
-    var s = Vec3(scales[g, 0], scales[g, 1], scales[g, 2])
-    var m0 = (axes.row(0) - axes.row(2) * tx) * s * (fx * inv_z)
-    var m1 = (axes.row(1) - axes.row(2) * ty) * s * (fy * inv_z)
-    var var_x = m0.dot(m0)
-    var var_y = m1.dot(m1)
-    var cov_xy = m0.dot(m1)
-
-    # det(M M^T) is |m0 x m1|^2. Unlike var_x * var_y - cov_xy^2 it cannot
-    # cancel to zero or below for a long thin splat, and the blur then keeps
-    # the determinant away from zero.
-    var normal = m0.cross(m1)
-    var det = normal.dot(normal) + SPLAT_BLUR * (var_x + var_y + SPLAT_BLUR)
-    var_x += SPLAT_BLUR
-    var_y += SPLAT_BLUR
 
     # Tight box around the ellipse where alpha reaches MIN_ALPHA, clipped to
     # the grid while still in float, since a gaussian near the camera can
     # project beyond the integer range.
-    var u = fx * slope_x + cx
-    var v = fy * slope_y + cy
-    var radius_x = ceil(kappa * sqrt(var_x))
-    var radius_y = ceil(kappa * sqrt(var_y))
+    var radius_x = ceil(kappa * sqrt(p.var_x))
+    var radius_y = ceil(kappa * sqrt(p.var_y))
     comptime tile = Float32(TILE)
-    var x_max = ceil(width / tile)
-    var y_max = ceil(height / tile)
-    var x0 = Int32(((u - radius_x) / tile).clamp(0.0, x_max))
-    var y0 = Int32(((v - radius_y) / tile).clamp(0.0, y_max))
-    var x1 = Int32(ceil((u + radius_x) / tile).clamp(0.0, x_max))
-    var y1 = Int32(ceil((v + radius_y) / tile).clamp(0.0, y_max))
+    var x_max = ceil(cam.width / tile)
+    var y_max = ceil(cam.height / tile)
+    var x0 = Int32(((p.u - radius_x) / tile).clamp(0.0, x_max))
+    var y0 = Int32(((p.v - radius_y) / tile).clamp(0.0, y_max))
+    var x1 = Int32(ceil((p.u + radius_x) / tile).clamp(0.0, x_max))
+    var y1 = Int32(ceil((p.v + radius_y) / tile).clamp(0.0, y_max))
     if x1 <= x0 or y1 <= y0:
         return  # entirely off screen
 
-    means2d[cid, g, 0] = u
-    means2d[cid, g, 1] = v
-    ellipses[cid, g, 0] = cov_xy / var_y
-    ellipses[cid, g, 1] = var_y / det
-    ellipses[cid, g, 2] = 1.0 / var_y
-    depths[cid, g] = z
+    means2d[cid, g, 0] = p.u
+    means2d[cid, g, 1] = p.v
+    ellipses[cid, g, 0] = p.shear
+    ellipses[cid, g, 1] = p.inv_var_x_given_y
+    ellipses[cid, g, 2] = p.inv_var_y
+    depths[cid, g] = center[2]
     counts[cid, g] = (x1 - x0) * (y1 - y0)
     bboxes[cid, g, 0] = x0
     bboxes[cid, g, 1] = y0

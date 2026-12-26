@@ -6,8 +6,8 @@ on NVIDIA, AMD and Apple GPUs.
 Everything users run is pure Mojo. Two rules apply to every milestone:
 
 - **Portable from the start.** A kernel is done when it passes its checks on
-  NVIDIA and compiles for AMD. Results on real AMD and Apple devices are
-  recorded in the README as they come in.
+  NVIDIA and compiles for AMD and Apple. Results on real AMD and Apple devices
+  are recorded in the README as they come in.
 - **Checked against an independent reference**, as the current kernels are.
   PyTorch and gsplat serve as development-only references for images and
   gradients. Users never install them.
@@ -24,10 +24,10 @@ tolerance. Met: 6.1M gaussians, maximum error 0.0042 (see the README).
 
 ## 2. Gradients
 
-- [ ] Backward pass for rasterization, projection and spherical harmonics
-- [ ] Finite-difference checks, and comparison with gsplat's gradients
+- [x] Backward pass for rasterization, projection and spherical harmonics
+- [x] Finite-difference checks, and comparison with gsplat's gradients
 
-Done when every parameter's gradient passes both checks.
+Done when every parameter's gradient passes both checks. Met: see the README.
 
 ## 3. Train
 
