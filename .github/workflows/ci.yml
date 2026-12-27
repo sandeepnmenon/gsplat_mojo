@@ -1,7 +1,7 @@
 name: CI
 
-# GitHub-hosted runners have no GPU, so this covers formatting and
-# compilation. Run the GPU checks in the README locally before merging.
+# GitHub-hosted runners have no GPU, so this covers formatting, compilation and
+# the one check that needs no GPU. Run the GPU checks in the README locally before merging.
 on:
   pull_request:
   push:
@@ -35,12 +35,14 @@ jobs:
         run: |
           pixi run mojo format gsplat_kernels tests
           git diff --exit-code
+      - name: Check the JPEG decoder
+        run: pixi run jpeg
       - name: Compile for each GPU family
         run: |
           for gpu in sm_89 gfx942 gfx1100 gfx1201 metal:4; do
-            for test in forward_test gradient_test intersect_test loss_test \
-                        primitives_test sizes_test sh_test train_test \
-                        render_ply; do
+            for test in colmap_test forward_test gradient_test intersect_test \
+                        loss_test primitives_test sizes_test sh_test \
+                        train_test render_ply; do
               echo "== $gpu $test"
               pixi run mojo build --target-accelerator "$gpu" \
                 -I . -I tests "tests/$test.mojo" -o "$RUNNER_TEMP/$test"
