@@ -32,7 +32,7 @@ Done when every parameter's gradient passes both checks. Met: see the README.
 ## 3. Train
 
 - [ ] COLMAP and image loading
-- [ ] L1 + SSIM loss, Adam, learning-rate schedule
+- [x] L1 + SSIM loss, Adam, learning-rate schedule
 - [ ] Densification, pruning and opacity reset
 - [ ] PLY export, PSNR/SSIM evaluation, `train` and `render` commands
 

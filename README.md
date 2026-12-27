@@ -4,8 +4,8 @@
 **train and render splats on any GPU from one codebase**: posed images in,
 `.ply` out, in pure Mojo, with no CUDA, Python or PyTorch to install.
 
-**Status: early.** Rendering and its gradients work; the training loop is not
-written yet. See the [roadmap](ROADMAP.md).
+**Status: early.** Rendering works, and so does training on a small synthetic
+scene. Training from photos is not written yet. See the [roadmap](ROADMAP.md).
 
 ![A torus knot over a checkered floor, 300k gaussians](assets/render_preview.png)
 
@@ -37,12 +37,12 @@ load PLY -> spherical harmonics -> project and count -> prefix sum
          -> emit (tile, depth) keys -> radix sort -> tile offsets -> rasterize
 
 image gradient -> rasterize backward -> project backward
-               -> spherical harmonics backward
+               -> spherical harmonics backward -> Adam
 ```
 
 | Path | Contents |
 |---|---|
-| `gsplat/gsplat_kernels/` | The Mojo package: loader, projection, sort, rasterizer, gradients |
+| `gsplat/gsplat_kernels/` | The Mojo package: loader, renderer, gradients, losses, optimizer |
 | `gsplat/tests/` | Self-checking programs, one per stage |
 
 `render()` and `render_backward()` in `gsplat_kernels/render.mojo` are the
@@ -61,6 +61,28 @@ finite differences of a separate float64 renderer, and agree to a few parts in
 a million of the largest. On the same bicycle views they also match gsplat's:
 the median gaussian differs by less than 0.01%.
 
+### Training
+
+The training code follows PyTorch's names and structure. There is no autograd:
+each loss also writes its gradient, and `model.backward` carries it on.
+
+```mojo
+optimizer.zero_grad()
+var output = model.render(ctx, cameras)
+var loss = image_loss(
+    ctx,
+    TileTensor(output.image.data, shape),
+    TileTensor(target, shape),
+    TileTensor(output.image.grad, shape),
+)
+model.backward(ctx, output)
+optimizer.step(ctx)
+```
+
+`tests/train_test.mojo` is a complete example. It starts from 400 displaced grey
+balls and trains on six images of a synthetic scene; a view it never saw goes
+from 18 to about 50 dB PSNR. The number of gaussians stays fixed for now.
+
 ## Checks
 
 Each program compares the GPU with an independent reference and exits non-zero
@@ -70,9 +92,11 @@ on a mismatch. Run from `gsplat/`:
 pixi run forward      # rasterizer: closed form, float64 reference, hard cases
 pixi run gradients    # backward pass: finite differences in float64
 pixi run intersect    # binning and depth order: serial reference
+pixi run loss         # L1 and SSIM: float64 reference, PyTorch values
 pixi run primitives   # prefix sum and radix sort: serial host versions
 pixi run sizes        # image sizes: float64 reference; cameras; 1.5M gaussians
 pixi run sh           # spherical harmonics and gradient: closed-form basis
+pixi run train        # Adam: PyTorch values; loss gradient; a small training run
 pixi run render-ply   # PLY loader, and every pixel against a float64 reference
 pixi run mojo format gsplat_kernels tests
 ```

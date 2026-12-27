@@ -38,8 +38,9 @@ jobs:
       - name: Compile for each GPU family
         run: |
           for gpu in sm_89 gfx942 gfx1100 gfx1201 metal:4; do
-            for test in forward_test gradient_test intersect_test \
-                        primitives_test sizes_test sh_test render_ply; do
+            for test in forward_test gradient_test intersect_test loss_test \
+                        primitives_test sizes_test sh_test train_test \
+                        render_ply; do
               echo "== $gpu $test"
               pixi run mojo build --target-accelerator "$gpu" \
                 -I . -I tests "tests/$test.mojo" -o "$RUNNER_TEMP/$test"
