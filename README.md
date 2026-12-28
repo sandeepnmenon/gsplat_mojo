@@ -64,7 +64,7 @@ the median gaussian differs by less than 0.01%.
 
 ### Training
 
-A scene comes from [COLMAP](https://colmap.github.io): undistorted JPEG photos
+A scene comes from [COLMAP](https://colmap.github.io): undistorted photos
 and a `sparse/0` folder, which is also how the Mip-NeRF 360 and Tanks and
 Temples scenes are published. The training code follows PyTorch's names and
 structure. There is no autograd: each loss also writes its gradient, and
@@ -98,7 +98,7 @@ The number of gaussians stays fixed for now. On the Mip-NeRF 360 garden scene at
 648x420, 2,000 steps from COLMAP's 138,766 points reach 25.39 dB PSNR on the 24
 photos held out. The same run with gsplat 1.6.0 and PyTorch also gives 25.39 dB.
 
-Photos must be baseline JPEG, the usual kind; PNG and progressive JPEG are not
+Photos can be PNG or baseline JPEG, the usual kind. Progressive JPEG is not
 supported yet.
 
 ## Checks
@@ -110,8 +110,8 @@ on a mismatch. Run from `gsplat/`:
 pixi run colmap       # COLMAP scene and first gaussians: known values
 pixi run forward      # rasterizer: closed form, float64 reference, hard cases
 pixi run gradients    # backward pass: finite differences in float64
+pixi run images       # JPEG and PNG decoders: libjpeg-turbo and libpng; no GPU
 pixi run intersect    # binning and depth order: serial reference
-pixi run jpeg         # JPEG decoder: libjpeg-turbo's pixels; needs no GPU
 pixi run loss         # L1 and SSIM: float64 reference, PyTorch values
 pixi run primitives   # prefix sum and radix sort: serial host versions
 pixi run sizes        # image sizes: float64 reference; cameras; 1.5M gaussians
