@@ -207,7 +207,7 @@ struct DeviceScene(Movable):
         var d_scales = _started(ctx, self.n * 3)
         var d_colors = _started(ctx, c * self.n * 3)
         var d_opacities = _started(ctx, c * self.n)
-        render_backward(
+        _ = render_backward(
             ctx,
             bins,
             TileTensor(self.means, row_major(self.n, Idx[3])),

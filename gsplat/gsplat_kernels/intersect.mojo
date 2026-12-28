@@ -208,6 +208,7 @@ struct TileBins(Movable):
     var means2d: DeviceBuffer[DTYPE]  # [C, N, 2], pixels
     # [C, N, 3]: (shear, 1 / var_x_given_y, 1 / var_y), see rasterize.mojo.
     var ellipses: DeviceBuffer[DTYPE]
+    var counts: DeviceBuffer[IDTYPE]  # [C, N], tiles each gaussian touches
     var n_isects: Int
     var n_tiles_x: Int
     var n_tiles_y: Int
@@ -296,6 +297,7 @@ def bin_gaussians(
     return TileBins(
         means2d=means2d^,
         ellipses=ellipses^,
+        counts=counts^,
         n_isects=n_isects,
         n_tiles_x=n_tiles_x,
         n_tiles_y=n_tiles_y,
