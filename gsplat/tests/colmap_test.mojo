@@ -12,7 +12,7 @@ from std.tempfile import TemporaryDirectory
 from max.gpu.host import DeviceContext
 
 from gsplat_kernels.colmap import Scene, load_colmap
-from gsplat_kernels.jpeg import load_jpeg
+from gsplat_kernels.image import load_image
 from gsplat_kernels.model import GaussianModel
 from gsplat_kernels.spherical_harmonics import SH_C0
 from scene import rnd
@@ -165,7 +165,7 @@ def check_views(ctx: DeviceContext, scene: Scene) raises:
 
     # The photo reaches the device unchanged.
     var target = a.target(ctx)
-    var photo = load_jpeg(DATA + "halved_colour.jpg")
+    var photo = load_image(DATA + "halved_colour.jpg")
     var cameras = a.cameras(ctx)
     if (
         cameras.width != 45
@@ -280,7 +280,7 @@ def main() raises:
         write_points(sparse + "points3D.bin")
         for names in [
             ("a.jpg", "halved_colour.jpg"),
-            ("b.jpg", "grey.jpg"),
+            ("b.jpg", "colour.png"),
             ("c.jpg", "halved_colour.jpg"),
         ]:
             with open(folder + "/photos/" + names[0], "w") as f:

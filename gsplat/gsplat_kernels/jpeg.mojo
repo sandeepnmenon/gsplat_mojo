@@ -1,7 +1,7 @@
 """Decoder for baseline JPEG, the format photo datasets and COLMAP use.
 
 A JPEG file stores each colour plane as 8 x 8 blocks of cosine coefficients,
-compressed with Huffman codes. `load_jpeg` reads the header segments, decodes
+compressed with Huffman codes. `decode_jpeg` reads the header segments, decodes
 the blocks into planes, then scales the colour planes up to full size and
 converts them to RGB. Section numbers refer to the standard, ITU T.81.
 
@@ -9,6 +9,8 @@ Progressive files, CMYK and more than 8 bits per sample are rejected.
 """
 
 from std.math import ceildiv, cos, floor, pi, sqrt
+
+from gsplat_kernels.image import RgbImage
 
 comptime Block = Array[Float32, 64]
 comptime Row = SIMD[DType.float32, 8]
@@ -22,15 +24,6 @@ comptime ZIGZAG: List[Int] = [
     58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
 ]
 # fmt: on
-
-
-@fieldwise_init
-struct RgbImage(Copyable, Movable):
-    """8-bit RGB pixels, row by row from the top left."""
-
-    var width: Int
-    var height: Int
-    var pixels: List[UInt8]  # [H, W, 3]
 
 
 struct Huffman(Copyable, Movable):
@@ -159,16 +152,6 @@ struct Component(Copyable, Movable):
         self.height = 0
         self.stride = 0
         self.plane = []
-
-
-def load_jpeg(path: String) raises -> RgbImage:
-    var data: List[UInt8]
-    with open(path, "r") as f:
-        data = f.read_bytes()
-    try:
-        return decode_jpeg(data)
-    except error:
-        raise Error(t"{path}: {error}")
 
 
 def decode_jpeg(data: Span[mut=False, UInt8, _]) raises -> RgbImage:

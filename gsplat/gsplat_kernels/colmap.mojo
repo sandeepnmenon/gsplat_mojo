@@ -1,7 +1,7 @@
 """Loads a COLMAP reconstruction: photos, their cameras and a point cloud.
 
 A scene is a folder with `sparse/0/{cameras,images,points3D}.bin` and a folder
-of JPEG photos, as COLMAP's `image_undistorter` writes it and as the usual
+of JPEG or PNG photos, as COLMAP's `image_undistorter` writes it and as the usual
 3DGS datasets are published:
 
     var scene = load_colmap("garden", images="images_4")
@@ -19,7 +19,7 @@ from max.gpu.host import DeviceBuffer, DeviceContext
 from layout import ImmTileTensor, MutTileTensor, TileTensor, row_major
 
 from gsplat_kernels.config import CDIM, DTYPE, TPB, LayoutN
-from gsplat_kernels.jpeg import load_jpeg
+from gsplat_kernels.image import load_image
 from gsplat_kernels.model import Cameras
 
 
@@ -130,7 +130,7 @@ def load_colmap(
 
 def _load_photo(mut view: View, folder: String, downscale: Int) raises:
     """Fill in the pixels, and fit the camera to the photo's actual size."""
-    var photo = load_jpeg(folder + view.name)
+    var photo = load_image(folder + view.name)
     var width = photo.width // downscale
     var height = photo.height // downscale
     if width == 0 or height == 0:

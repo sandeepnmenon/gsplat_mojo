@@ -35,8 +35,8 @@ jobs:
         run: |
           pixi run mojo format gsplat_kernels tests
           git diff --exit-code
-      - name: Check the JPEG decoder
-        run: pixi run jpeg
+      - name: Check the JPEG and PNG decoders
+        run: pixi run images
       - name: Compile for each GPU family
         run: |
           for gpu in sm_89 gfx942 gfx1100 gfx1201 metal:4; do

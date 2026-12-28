@@ -1,11 +1,13 @@
-"""Self-checking test for the JPEG decoder. Needs no GPU.
+"""Self-checking test for the JPEG and PNG decoders. Needs no GPU.
 
-Each `tests/data/*.jpg` stores its colour in a different way. It is compared
-with the `.rgb` file next to it, the pixels libjpeg-turbo decodes from it.
-Damaged and unsupported files must raise an error.
+Each image in `tests/data` stores its pixels in a different way. It is compared
+with the `.rgb` file next to it, the pixels libjpeg-turbo or libpng decodes
+from it. Damaged and unsupported files must raise an error.
 """
 
-from gsplat_kernels.jpeg import decode_jpeg, load_jpeg
+from gsplat_kernels.image import load_image
+from gsplat_kernels.jpeg import decode_jpeg
+from gsplat_kernels.png import decode_png
 
 comptime DATA = "tests/data/"
 # libjpeg rounds after every step and this decoder only at the end.
@@ -18,8 +20,8 @@ def read(path: String) raises -> List[UInt8]:
         return f.read_bytes()
 
 
-def check_file(name: String, width: Int, height: Int) raises:
-    var image = load_jpeg(DATA + name + ".jpg")
+def check_file(name: String, format: String, width: Int, height: Int) raises:
+    var image = load_image(DATA + name + format)
     var expected = read(DATA + name + ".rgb")
     if image.width != width or image.height != height:
         raise Error(t"{name}: decoded as {image.width} x {image.height}")
@@ -33,24 +35,33 @@ def check_file(name: String, width: Int, height: Int) raises:
         total += difference
     var mean = Float64(total) / Float64(len(expected))
     print(t"{name}: differs by {mean} of 255 on average, {largest} at most")
+    if format == ".png" and largest > 0:
+        raise Error(t"{name}: PNG pixels must be exact")
     if largest > MAX_DIFFERENCE or mean > MEAN_DIFFERENCE:
         raise Error(t"{name}: the pixels are wrong")
 
 
 def rejected(data: List[UInt8]) -> Bool:
     try:
-        _ = decode_jpeg(data)
+        if len(data) > 0 and data[0] == 137:
+            _ = decode_png(data)
+        else:
+            _ = decode_jpeg(data)
         return False
     except:
         return True
 
 
 def main() raises:
-    check_file("full_colour", 17, 33)
-    check_file("halved_across", 17, 33)
-    check_file("halved_colour", 45, 35)  # with restart markers
-    check_file("separate_planes", 17, 33)
-    check_file("grey", 45, 35)
+    check_file("full_colour", ".jpg", 17, 33)
+    check_file("halved_across", ".jpg", 17, 33)
+    check_file("halved_colour", ".jpg", 45, 35)  # with restart markers
+    check_file("separate_planes", ".jpg", 17, 33)
+    check_file("grey", ".jpg", 45, 35)
+    check_file("colour", ".png", 17, 33)
+    check_file("transparent", ".png", 17, 33)
+    check_file("interlaced_palette", ".png", 17, 33)
+    check_file("grey_16_bit", ".png", 17, 33)
 
     if not rejected(read(DATA + "progressive.jpg")):
         raise Error("a progressive file was not rejected")
@@ -63,4 +74,12 @@ def main() raises:
     short.extend([UInt8(0xFF), 0xD9])  # the end marker, too early
     if not rejected(short):
         raise Error("a file without its last blocks was not rejected")
-    print("PASS: pixels match libjpeg-turbo, and bad files are rejected")
+
+    var png = read(DATA + "colour.png")
+    for size in range(len(png)):
+        if not rejected(List[UInt8](png[0:size])):
+            raise Error(t"a PNG cut off after {size} bytes was not rejected")
+    png[len(png) - 40] ^= 1  # in the compressed pixels
+    if not rejected(png):
+        raise Error("a damaged PNG was not rejected")
+    print("PASS: JPEG and PNG pixels are right, and bad files are rejected")
