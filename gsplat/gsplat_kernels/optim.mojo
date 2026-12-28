@@ -24,6 +24,12 @@ struct Parameter(Copyable, Movable):
     var data: DeviceBuffer[DTYPE]
     var grad: DeviceBuffer[DTYPE]
 
+    def __init__(
+        out self, data: DeviceBuffer[DTYPE], grad: DeviceBuffer[DTYPE]
+    ):
+        self.data = data.copy()
+        self.grad = grad.copy()
+
     def __init__(out self, ctx: DeviceContext, values: List[Float32]) raises:
         self.data = ctx.enqueue_create_buffer[DTYPE](len(values))
         with self.data.map_to_host() as host:
@@ -79,6 +85,16 @@ struct Adam(Movable):
             self.exp_avg.append(zeros_like(ctx, group.param.data))
             self.exp_avg_sq.append(zeros_like(ctx, group.param.data))
         self.param_groups = param_groups^
+
+    def index_of(self, param: Parameter) raises -> Int:
+        """The group that trains exactly this parameter."""
+        for i in range(len(self.param_groups)):
+            if (
+                self.param_groups[i].param.data.unsafe_ptr()
+                == param.data.unsafe_ptr()
+            ):
+                return i
+        raise Error("Adam: this parameter is not being optimized")
 
     def zero_grad(self) raises:
         for group in self.param_groups:

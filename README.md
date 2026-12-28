@@ -4,8 +4,8 @@
 **train and render splats on any GPU from one codebase**: posed images in,
 `.ply` out, in pure Mojo, with no CUDA, Python or PyTorch to install.
 
-**Status: early.** Rendering works, and so does training from photos, but only
-with a fixed number of gaussians and without a ready-made command yet. See the
+**Status: early.** Rendering and training from photos work, but there is no
+ready-made command for training yet, and trained scenes cannot be saved. See the
 [roadmap](ROADMAP.md).
 
 ![A torus knot over a checkered floor, 300k gaussians](assets/render_preview.png)
@@ -75,6 +75,7 @@ var scene = load_colmap("garden", images="images_8")
 var model = GaussianModel.from_points(
     ctx, scene.points.positions, scene.points.colors
 )
+var strategy = DefaultStrategy(ctx, model, scene.extent())
 
 # One step, on view i:
 var cameras = scene.views[i].cameras(ctx)
@@ -90,13 +91,20 @@ var loss = image_loss(
 )
 model.backward(ctx, output)
 optimizer.step(ctx)
+strategy.step_post_backward(ctx, model, optimizer, step, output)
 ```
 
 `tests/train_test.mojo` is a complete example on a small synthetic scene.
 
-The number of gaussians stays fixed for now. On the Mip-NeRF 360 garden scene at
-648x420, 2,000 steps from COLMAP's 138,766 points reach 25.39 dB PSNR on the 24
-photos held out. The same run with gsplat 1.6.0 and PyTorch also gives 25.39 dB.
+The strategy adds gaussians where detail is missing and removes useless ones, as
+in the original paper and gsplat's strategy of the same name. On the Mip-NeRF
+360 garden scene at 648x420, after 7,000 steps and on 24 photos held out:
+
+| | Gaussians | PSNR |
+|---|---|---|
+| Number of gaussians fixed | 139k | 26.86 dB |
+| With `DefaultStrategy` | 2.10M | 28.40 dB |
+| gsplat 1.6.0 and PyTorch, same settings | 2.12M | 28.49 dB |
 
 Photos can be PNG or baseline JPEG, the usual kind. Progressive JPEG is not
 supported yet.
@@ -116,6 +124,7 @@ pixi run loss         # L1 and SSIM: float64 reference, PyTorch values
 pixi run primitives   # prefix sum and radix sort: serial host versions
 pixi run sizes        # image sizes: float64 reference; cameras; 1.5M gaussians
 pixi run sh           # spherical harmonics and gradient: closed-form basis
+pixi run strategy     # adding and removing gaussians: serial version; training
 pixi run train        # Adam: PyTorch values; loss gradient; a small training run
 pixi run render-ply   # PLY loader, and every pixel against a float64 reference
 pixi run mojo format gsplat_kernels tests

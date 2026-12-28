@@ -16,6 +16,7 @@ primitives = "mojo run -I . -I tests tests/primitives_test.mojo"
 render-ply = "mojo run -I . -I tests tests/render_ply.mojo"
 sh = "mojo run -I . -I tests tests/sh_test.mojo"
 sizes = "mojo run -I . -I tests tests/sizes_test.mojo"
+strategy = "mojo run -I . -I tests tests/strategy_test.mojo"
 train = "mojo run -I . -I tests tests/train_test.mojo"
 
 [dependencies]

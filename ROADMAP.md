@@ -33,7 +33,7 @@ Done when every parameter's gradient passes both checks. Met: see the README.
 
 - [x] COLMAP and image loading
 - [x] L1 + SSIM loss, Adam, learning-rate schedule
-- [ ] Densification, pruning and opacity reset
+- [x] Densification, pruning and opacity reset
 - [ ] PLY export, PSNR/SSIM evaluation, `train` and `render` commands
 
 Done when a Mip-NeRF 360 scene trains to published 3DGS quality. The

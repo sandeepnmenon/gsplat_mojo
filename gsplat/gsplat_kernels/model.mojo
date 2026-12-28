@@ -74,6 +74,8 @@ struct RenderOutput(Movable):
     var opacities: DeviceBuffer[DTYPE]  # [C, N]
     var colors: DeviceBuffer[DTYPE]  # [C, N, 3]
     var bins: TileBins
+    # [C, N, 2], by the projected centres; `backward` fills it in.
+    var grad_means2d: Optional[DeviceBuffer[DTYPE]]
 
 
 @fieldwise_init
@@ -190,9 +192,10 @@ struct GaussianModel(Movable):
             opacities^,
             colors^,
             bins^,
+            None,
         )
 
-    def backward(mut self, ctx: DeviceContext, output: RenderOutput) raises:
+    def backward(mut self, ctx: DeviceContext, mut output: RenderOutput) raises:
         """Add the loss's gradient by every parameter to its `grad`."""
         ref cameras = output.cameras
         var n = self.count
@@ -203,7 +206,7 @@ struct GaussianModel(Movable):
         var grad_scales = zeros_like(ctx, output.scales)
         var grad_opacities = zeros_like(ctx, output.opacities)
         var grad_colors = zeros_like(ctx, output.colors)
-        render_backward(
+        output.grad_means2d = render_backward(
             ctx,
             output.bins,
             TileTensor(self.means.data, row_major(n, Idx[3])),

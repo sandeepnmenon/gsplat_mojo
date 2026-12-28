@@ -6,7 +6,7 @@ number of gaussians and cameras and the image size are all read from the
 tensors.
 """
 
-from max.gpu.host import DeviceContext
+from max.gpu.host import DeviceBuffer, DeviceContext
 from layout import Idx, ImmTileTensor, MutTileTensor, TileTensor, row_major
 
 from gsplat_kernels.config import (
@@ -109,8 +109,11 @@ def render_backward(
     grad_scales: MutTileTensor[DTYPE, LayoutN3, _],
     grad_colors: MutTileTensor[DTYPE, LayoutCN3, _],
     grad_opacities: MutTileTensor[DTYPE, LayoutCN, _],
-) raises:
+) raises -> DeviceBuffer[DTYPE]:
     """Add a loss's gradient by every gaussian to the last five tensors.
+
+    Returns the gradient by the projected centres, [C, N, 2] in pixels, which
+    shows where more gaussians are needed.
 
     Takes the inputs of `render`, the tile lists and image it produced, and
     the loss's gradient by that image. Clear the outputs before the first call:
@@ -177,3 +180,4 @@ def render_backward(
         width,
         height,
     )
+    return grad_means2d^
