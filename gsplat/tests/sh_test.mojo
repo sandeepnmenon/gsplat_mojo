@@ -19,8 +19,9 @@ from std.testing import assert_raises
 from max.gpu.host import DeviceBuffer, DeviceContext
 from layout import Idx, TileTensor, row_major
 
-from device_scene import ALREADY_THERE, upload
+from device_scene import ALREADY_THERE
 from gsplat_kernels.config import CDIM, DTYPE
+from gsplat_kernels.optim import upload
 from gsplat_kernels.spherical_harmonics import (
     compute_colors_from_sh,
     sh_backward,

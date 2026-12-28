@@ -21,6 +21,9 @@ from layout import ImmTileTensor, MutTileTensor, TileTensor, row_major
 from gsplat_kernels.config import CDIM, DTYPE, TPB, LayoutN
 from gsplat_kernels.image import load_image
 from gsplat_kernels.model import Cameras
+from gsplat_kernels.optim import upload
+
+comptime MAX_PHOTO_SIZE = 1600  # pixels; more takes longer and gains little
 
 
 @fieldwise_init
@@ -47,8 +50,8 @@ struct View(Copyable, Movable):
             1,
             self.width,
             self.height,
-            _upload(ctx, self.viewmat),
-            _upload(ctx, self.k),
+            upload(ctx, self.viewmat),
+            upload(ctx, self.k),
         )
 
     def target(self, ctx: DeviceContext) raises -> DeviceBuffer[DTYPE]:
@@ -58,7 +61,7 @@ struct View(Copyable, Movable):
         of them as floats can be larger than the device's memory.
         """
         var size = len(self.pixels)
-        var bytes = _upload(ctx, self.pixels)
+        var bytes = upload(ctx, self.pixels)
         var target = ctx.enqueue_create_buffer[DTYPE](size)
         ctx.enqueue_function[bytes_to_float](
             TileTensor(bytes, row_major(size)).as_imm(),
@@ -95,15 +98,16 @@ struct Scene(Movable):
 
 
 def load_colmap(
-    path: String, images: String = "images", downscale: Int = 1
+    path: String, images: String = "images", downscale: Int = 0
 ) raises -> Scene:
     """Load the scene in folder `path`, with photos from its folder `images`.
 
     The photos may be smaller than those COLMAP saw. `downscale` shrinks them
-    further by averaging squares of that many pixels.
+    further by averaging squares of that many pixels; 0 shrinks each just
+    enough for its longer side to be at most MAX_PHOTO_SIZE.
     """
-    if downscale < 1:
-        raise Error("load_colmap: downscale must be at least 1")
+    if downscale < 0:
+        raise Error("load_colmap: downscale must not be negative")
     var model = path + "/sparse/0/"
     var cameras = read_cameras(model + "cameras.bin")
     var views = read_images(model + "images.bin", cameras)
@@ -128,9 +132,12 @@ def load_colmap(
     return Scene(views^, points^)
 
 
-def _load_photo(mut view: View, folder: String, downscale: Int) raises:
+def _load_photo(mut view: View, folder: String, requested: Int) raises:
     """Fill in the pixels, and fit the camera to the photo's actual size."""
     var photo = load_image(folder + view.name)
+    var downscale = requested
+    if downscale == 0:
+        downscale = ceildiv(max(photo.width, photo.height), MAX_PHOTO_SIZE)
     var width = photo.width // downscale
     var height = photo.height // downscale
     if width == 0 or height == 0:
@@ -308,14 +315,3 @@ def bytes_to_float(
     var i = global_idx.x
     if i < Int(bytes.dim[0]()):
         floats[i] = Float32(bytes[i]) / 255.0
-
-
-def _upload[
-    dtype: DType
-](ctx: DeviceContext, values: List[Scalar[dtype]]) raises -> DeviceBuffer[
-    dtype
-]:
-    var buf = ctx.enqueue_create_buffer[dtype](len(values))
-    ctx.enqueue_copy(buf, values.unsafe_ptr())
-    ctx.synchronize()
-    return buf^

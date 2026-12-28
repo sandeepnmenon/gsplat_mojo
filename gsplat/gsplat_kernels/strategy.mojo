@@ -57,6 +57,7 @@ struct DefaultStrategy(Movable):
     var refine_stop: Int
     var refine_every: Int
     var reset_every: Int
+    var max_count: Int  # add only as many gaussians as this allows
     # Since the last refinement, for each gaussian: the sum of its gradients on
     # the image, and the number of views it was in.
     var grad2d: DeviceBuffer[DTYPE]
@@ -77,6 +78,7 @@ struct DefaultStrategy(Movable):
         self.refine_stop = 15_000
         self.refine_every = 100
         self.reset_every = 3000
+        self.max_count = 1 << 31  # no limit in practice
         self.grad2d = zeros_like(ctx, model.logit_opacities.data)
         self.view_count = zeros_like(ctx, model.logit_opacities.data)
 
@@ -140,30 +142,37 @@ struct DefaultStrategy(Movable):
         if prune_large:
             prune_scale = self.prune_scale3d * self.scene_extent
 
-        # Decide, and count how many gaussians each one turns into.
+        # Decide, and count how many gaussians each one turns into. The offsets
+        # are their places in the new, gapless tensors.
         var n = model.count
         var actions = ctx.enqueue_create_buffer[IDTYPE](n)
         var copies = ctx.enqueue_create_buffer[IDTYPE](n)
-        ctx.enqueue_function[decide_kernel](
-            TileTensor(self.grad2d, row_major(n)).as_imm(),
-            TileTensor(self.view_count, row_major(n)).as_imm(),
-            TileTensor(model.log_scales.data, row_major(n, Idx[3])).as_imm(),
-            TileTensor(model.logit_opacities.data, row_major(n)).as_imm(),
-            TileTensor(actions, row_major(n)),
-            TileTensor(copies, row_major(n)),
-            self.prune_opacity,
-            self.grow_grad2d,
-            self.grow_scale3d * self.scene_extent,
-            prune_scale,
-            grid_dim=ceildiv(n, TPB),
-            block_dim=TPB,
-        )
-
-        # Their places in the new, gapless tensors.
         var offsets = ctx.enqueue_create_buffer[IDTYPE](n)
         var scan = PrefixSum(ctx, n)
-        scan.run(ctx, copies, offsets)
-        var new_n = scan.total(ctx)
+        var new_n: Int
+        var grow_grad2d = self.grow_grad2d
+        while True:
+            ctx.enqueue_function[decide_kernel](
+                TileTensor(self.grad2d, row_major(n)).as_imm(),
+                TileTensor(self.view_count, row_major(n)).as_imm(),
+                TileTensor(
+                    model.log_scales.data, row_major(n, Idx[3])
+                ).as_imm(),
+                TileTensor(model.logit_opacities.data, row_major(n)).as_imm(),
+                TileTensor(actions, row_major(n)),
+                TileTensor(copies, row_major(n)),
+                self.prune_opacity,
+                grow_grad2d,
+                self.grow_scale3d * self.scene_extent,
+                prune_scale,
+                grid_dim=ceildiv(n, TPB),
+                block_dim=TPB,
+            )
+            scan.run(ctx, copies, offsets)
+            new_n = scan.total(ctx)
+            if new_n <= max(self.max_count, n):
+                break
+            grow_grad2d *= 2.0  # too many: only add where it matters most
         if new_n == 0:
             raise Error("strategy: every gaussian became transparent")
         var sources = ctx.enqueue_create_buffer[IDTYPE](new_n)

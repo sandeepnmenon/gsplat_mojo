@@ -1,7 +1,7 @@
-"""Loads a photo, JPEG or PNG, as 8-bit RGB."""
+"""Loads photos, JPEG or PNG, as 8-bit RGB, and saves images as PNG."""
 
 from gsplat_kernels.jpeg import decode_jpeg
-from gsplat_kernels.png import PNG_SIGNATURE, decode_png
+from gsplat_kernels.png import PNG_SIGNATURE, decode_png, encode_png
 
 
 @fieldwise_init
@@ -26,3 +26,8 @@ def load_image(path: String) raises -> RgbImage:
     except error:
         raise Error(t"{path}: {error}")
     raise Error(t"{path}: not a JPEG or PNG file")
+
+
+def save_png(path: String, image: RgbImage) raises:
+    with open(path, "w") as f:
+        f.write_bytes(encode_png(image))

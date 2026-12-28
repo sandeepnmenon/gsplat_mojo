@@ -7,9 +7,8 @@ from layout import TileTensor
 from gsplat_kernels.config import DTYPE
 from gsplat_kernels.losses import image_loss
 from gsplat_kernels.model import Cameras, GaussianModel, RenderOutput
-from gsplat_kernels.optim import Adam, Parameter, ParamGroup
+from gsplat_kernels.optim import Adam, Parameter, ParamGroup, upload
 from gsplat_kernels.spherical_harmonics import SH_C0
-from device_scene import upload
 from scene import intrinsics, rnd, spread_scene
 
 comptime N = 400
@@ -130,11 +129,11 @@ def make_optimizer(ctx: DeviceContext, model: GaussianModel) raises -> Adam:
     return Adam(
         ctx,
         [
-            ParamGroup(model.means.copy(), lr=1.6e-3),
-            ParamGroup(model.quats.copy(), lr=1e-3),
-            ParamGroup(model.log_scales.copy(), lr=5e-3),
-            ParamGroup(model.logit_opacities.copy(), lr=2.5e-2),
-            ParamGroup(model.sh.copy(), lr=2.5e-3),
+            ParamGroup(model.means, lr=1.6e-3),
+            ParamGroup(model.quats, lr=1e-3),
+            ParamGroup(model.log_scales, lr=5e-3),
+            ParamGroup(model.logit_opacities, lr=2.5e-2),
+            ParamGroup(model.sh, lr=2.5e-3),
         ],
         eps=1e-15,
     )

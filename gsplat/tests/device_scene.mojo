@@ -5,6 +5,7 @@ from layout import Idx, TileTensor, row_major
 
 from gsplat_kernels.config import CDIM, DTYPE, IDTYPE
 from gsplat_kernels.intersect import TileBins, bin_gaussians
+from gsplat_kernels.optim import upload
 from gsplat_kernels.rasterize import rasterize
 from gsplat_kernels.render import render, render_backward
 from scene import HostScene
@@ -13,18 +14,6 @@ comptime GUARD = 256  # values past each output that must stay untouched
 # Gradients are added to what a buffer holds, so the tests start from this.
 comptime ALREADY_THERE: Float32 = 0.5
 comptime UNWRITTEN: Float32 = -1.0  # no kernel produces a negative value
-
-
-def upload[
-    dtype: DType
-](ctx: DeviceContext, values: List[Scalar[dtype]]) raises -> DeviceBuffer[
-    dtype
-]:
-    var buf = ctx.enqueue_create_buffer[dtype](len(values))
-    with buf.map_to_host() as host:
-        for i in range(len(values)):
-            host[i] = values[i]
-    return buf^
 
 
 @fieldwise_init

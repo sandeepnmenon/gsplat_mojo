@@ -7,8 +7,9 @@ The sizes sit on either side of every block boundary, and past the
 from std.sys import has_accelerator
 from max.gpu.host import DeviceContext
 
-from device_scene import GUARD, upload
+from device_scene import GUARD
 from gsplat_kernels.config import COUNT_MAX, IDTYPE
+from gsplat_kernels.optim import upload
 from gsplat_kernels.scan import SCAN_BLOCK, PrefixSum
 from gsplat_kernels.sort import RADIX_EPB, radix_sort_pairs
 from scene import rnd

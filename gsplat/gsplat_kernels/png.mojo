@@ -1,9 +1,10 @@
-"""Decoder for PNG.
+"""Decoder and encoder for PNG.
 
 A PNG file stores exact pixels. Each row is first turned into differences from
 its neighbours ("filtered"), then everything is compressed with DEFLATE, the
 method zip files use. `decode_png` undoes both. It handles every colour type,
-bit depth and interlacing.
+bit depth and interlacing. `encode_png` keeps it simple and writes RGB without
+filtering or compressing it.
 
 Formats: https://www.w3.org/TR/png-3/ and RFC 1950 and 1951 for DEFLATE.
 """
@@ -144,6 +145,67 @@ def decode_png(data: Span[mut=False, UInt8, _]) raises -> RgbImage:
                     image.pixels[i * 3 + k] = rgb[k]
         start += pass_height * (stride + 1)
     return image^
+
+
+def encode_png(image: RgbImage) raises -> List[UInt8]:
+    var row_bytes = image.width * 3
+    if len(image.pixels) != image.height * row_bytes or row_bytes == 0:
+        raise Error("encode_png: the number of pixels does not match the size")
+    var rows = List[UInt8](capacity=image.height * (row_bytes + 1))
+    for y in range(image.height):
+        rows.append(0)  # this row is not filtered
+        rows.extend(image.pixels[y * row_bytes : (y + 1) * row_bytes])
+
+    var header: List[UInt8] = []
+    _append_u32(header, image.width)
+    _append_u32(header, image.height)
+    header.extend([UInt8(8), RGB, 0, 0, 0])  # bits per channel, colour type
+
+    # A zlib stream of DEFLATE blocks stored as they are, 65535 bytes at most.
+    var stream: List[UInt8] = [0x78, 0x01]
+    for start in range(0, len(rows), 65535):
+        var size = min(len(rows) - start, 65535)
+        stream.append(UInt8(start + size == len(rows)))  # the last block?
+        for value in [size, 65535 - size]:
+            stream.append(UInt8(value & 255))
+            stream.append(UInt8(value >> 8))
+        stream.extend(rows[start : start + size])
+    # Its checksum, Adler-32.
+    var a = 1
+    var b = 0
+    for byte in rows:
+        a = (a + Int(byte)) % 65521
+        b = (b + a) % 65521
+    _append_u32(stream, b << 16 | a)
+
+    var data = materialize[PNG_SIGNATURE]()
+    _append_chunk(data, "IHDR", header)
+    _append_chunk(data, "IDAT", stream)
+    _append_chunk(data, "IEND", [])
+    return data^
+
+
+def _append_chunk(mut data: List[UInt8], type: String, content: List[UInt8]):
+    _append_u32(data, len(content))
+    var start = len(data)
+    data.extend(type.as_bytes())
+    data.extend(content.copy())
+    # Checksum of the type and the content, CRC-32.
+    var table: List[UInt32] = []
+    for i in range(256):
+        var value = UInt32(i)
+        for _ in range(8):
+            value = (value >> 1) ^ (value & 1) * 0xEDB88320
+        table.append(value)
+    var crc: UInt32 = 0xFFFFFFFF
+    for i in range(start, len(data)):
+        crc = (crc >> 8) ^ table[Int(crc & 255) ^ Int(data[i])]
+    _append_u32(data, Int(~crc))
+
+
+def _append_u32(mut data: List[UInt8], value: Int):
+    for shift in [24, 16, 8, 0]:
+        data.append(UInt8(value >> shift & 255))
 
 
 def _u32(data: Span[mut=False, UInt8, _], at: Int) -> Int:

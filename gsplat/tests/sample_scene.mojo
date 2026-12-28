@@ -104,14 +104,7 @@ def write_sample_ply(path: String) raises:
     header += "element vertex " + String(N_SAMPLE) + "\n"
     for name in names.split(" "):
         header += "property float " + String(name) + "\n"
-    # The loader reads the payload as float32, so it has to be 4-byte aligned.
-    var tail = String("end_header\n")
-    var pad = String("comment ")
-    while (
-        header.byte_length() + pad.byte_length() + 1 + tail.byte_length()
-    ) % 4 != 0:
-        pad += "-"
-    header += pad + "\n" + tail
+    header += "end_header\n"
 
     var data = List[Float32](capacity=N_SAMPLE * N_PROPS)
     for g in range(N_SAMPLE):

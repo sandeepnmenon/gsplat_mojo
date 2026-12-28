@@ -14,11 +14,10 @@ from max.gpu.host import DeviceBuffer, DeviceContext
 
 from gsplat_kernels.config import DTYPE
 from gsplat_kernels.model import Cameras, GaussianModel
-from gsplat_kernels.optim import Adam, Parameter
+from gsplat_kernels.optim import Adam, Parameter, upload
 from gsplat_kernels.strategy import DefaultStrategy
 from gsplat_kernels.utils_t import quat_to_rotmat, transpose
 from gsplat_kernels.vec import Vec3, Vec4
-from device_scene import upload
 from scene import rnd
 from training_scene import (
     loss_and_gradient,
@@ -39,16 +38,6 @@ def download(buf: DeviceBuffer[DTYPE]) raises -> List[Float32]:
         for i in range(len(buf)):
             values.append(host[i])
     return values^
-
-
-def parameters(model: GaussianModel) -> List[Parameter]:
-    return [
-        model.means.copy(),
-        model.quats.copy(),
-        model.log_scales.copy(),
-        model.logit_opacities.copy(),
-        model.sh.copy(),
-    ]
 
 
 def check_state(ctx: DeviceContext) raises:
@@ -157,17 +146,20 @@ struct MadeUp(Movable):
         self.strategy = strategy^
 
 
-def check_refine(ctx: DeviceContext, n: Int, prune_large: Bool) raises:
+def check_refine(
+    ctx: DeviceContext, n: Int, prune_large: Bool, max_count: Int = 1 << 31
+) raises:
     var before = MadeUp(ctx, n)
     var after = MadeUp(ctx, n)
+    after.strategy.max_count = max_count
     after.strategy.refine(
         ctx, after.model, after.optimizer, prune_large=prune_large, seed=7
     )
 
     var old: List[List[Float32]] = []
     var new: List[List[Float32]] = []
-    var old_params = parameters(before.model)
-    var new_params = parameters(after.model)
+    var old_params = before.model.parameters()
+    var new_params = after.model.parameters()
     for p in range(5):
         old.append(download(old_params[p].data))
         old.append(download(before.optimizer.exp_avg[p]))
@@ -184,6 +176,24 @@ def check_refine(ctx: DeviceContext, n: Int, prune_large: Bool) raises:
         if len(new[p * 3]) != after.model.count * materialize[WIDTHS]()[p]:
             raise Error("a tensor does not fit the number of gaussians")
 
+    # With a limit, only those with the largest gradients grow.
+    var threshold: Float32 = 0.0002
+    while True:
+        var count = 0
+        for g in range(n):
+            var grows = g % 5 > 0 and 0.0008 * rnd(g, 3) > threshold
+            var size = exp(old[2 * 3][g * 3])
+            if grows and size > 0.1:
+                size /= 1.6
+            var opacity = 1.0 / (1.0 + exp(-old[3 * 3][g]))
+            if opacity >= 0.005 and not (prune_large and size > 1.0):
+                count += 2 if grows else 1
+        if count <= max(max_count, n):
+            break
+        threshold *= 2.0
+    if max_count < 1 << 31 and threshold == 0.0002:
+        raise Error("the made-up model stays below the limit")
+
     var j = 0  # new gaussian
     var n_split = 0
     var n_twins = 0
@@ -194,7 +204,7 @@ def check_refine(ctx: DeviceContext, n: Int, prune_large: Bool) raises:
     for g in range(n):
         var size = exp(old[2 * 3][g * 3])
         var opacity = 1.0 / (1.0 + exp(-old[3 * 3][g]))
-        var grows = g % 5 > 0 and 0.0008 * rnd(g, 3) > 0.0002
+        var grows = g % 5 > 0 and 0.0008 * rnd(g, 3) > threshold
         var splits = grows and size > 0.1
         n_saved += Int(splits and 1.0 < size < 1.6)
         if splits:
@@ -247,7 +257,7 @@ def check_refine(ctx: DeviceContext, n: Int, prune_large: Bool) raises:
         t"  {n} -> {j}: {n_twins} duplicated, {n_split} split,"
         t" {n_removed} removed"
     )
-    if n > 1000:
+    if n > 1000 and max_count == 1 << 31:
         if min(n_twins, min(n_split, n_removed)) < n // 20 or n_saved < 50:
             raise Error("the made-up model leaves a case out")
         var m = Float32(2 * n_split)
@@ -343,6 +353,8 @@ def main() raises:
     check_refine(ctx, 5000, prune_large=False)
     check_refine(ctx, 5000, prune_large=True)
     check_refine(ctx, 3, prune_large=False)
+    check_refine(ctx, 5000, prune_large=False, max_count=5500)
+    check_refine(ctx, 5000, prune_large=False, max_count=10)
     print("Schedule:")
     check_schedule(ctx)
     print("Training from too few gaussians:")

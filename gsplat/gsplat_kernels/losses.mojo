@@ -3,10 +3,10 @@
 Written like their PyTorch counterparts, except that there is no autograd: each
 function also adds its gradient to `grad`, times `weight`, the derivative of
 the final loss by this one. Images are [C, H, W, 3] with values in [0, 1], and
-every loss is a mean over all values.
+every loss is a mean over all values. PSNR, which only measures, is here too.
 """
 
-from std.math import ceildiv, exp
+from std.math import ceildiv, exp, log10
 from max.gpu import global_idx
 from max.gpu.host import DeviceBuffer, DeviceContext
 from layout import Idx, ImmTileTensor, MutTileTensor, TileTensor, row_major
@@ -120,6 +120,38 @@ def ssim(
     return mean(ctx, TileTensor(ssim_map, shape).as_imm())
 
 
+def psnr(
+    ctx: DeviceContext,
+    image: ImmTileTensor[DTYPE, LayoutCHW3, _],
+    target: ImmTileTensor[DTYPE, LayoutCHW3, _],
+) raises -> Float64:
+    """Peak signal-to-noise ratio in dB, for values in [0, 1]. No gradient."""
+    _check_shapes(image, target, target)
+    var n_pixels = _count_pixels(image)
+    var squares = ctx.enqueue_create_buffer[DTYPE](n_pixels * CDIM)
+    ctx.enqueue_function[squared_difference_kernel](
+        image,
+        target,
+        TileTensor(squares, _shape_of(image)),
+        grid_dim=ceildiv(n_pixels, TPB),
+        block_dim=TPB,
+    )
+    var squared_error = mean(
+        ctx, TileTensor(squares, _shape_of(image)).as_imm()
+    )
+    return -10.0 * log10(Float64(squared_error))
+
+
+def clamp_image(
+    ctx: DeviceContext, image: MutTileTensor[DTYPE, LayoutCHW3, _]
+) raises:
+    """Limit a render to [0, 1], in place, as saving it to a file would."""
+    var n_pixels = _count_pixels(image)
+    ctx.enqueue_function[clamp_kernel](
+        image, grid_dim=ceildiv(n_pixels, TPB), block_dim=TPB
+    )
+
+
 def l1_kernel(
     image: KernelInput,
     target: KernelInput,
@@ -216,6 +248,29 @@ def ssim_grad_kernel(
             + 2.0 * image[c, i, j, k] * d_xx[c, i, j, k]
             + target[c, i, j, k] * d_xy[c, i, j, k]
         )
+
+
+def squared_difference_kernel(
+    image: KernelInput, target: KernelInput, squares: KernelOutput
+):
+    comptime assert image.flat_rank == 4
+    comptime assert target.flat_rank == 4
+    comptime assert squares.flat_rank == 4
+    if global_idx.x >= _count_pixels(image):
+        return
+    var c, i, j = _pixel(image)
+    comptime for k in range(CDIM):
+        var d: Float32 = image[c, i, j, k] - target[c, i, j, k]
+        squares[c, i, j, k] = d * d
+
+
+def clamp_kernel(image: KernelOutput):
+    comptime assert image.flat_rank == 4
+    if global_idx.x >= _count_pixels(image):
+        return
+    var c, i, j = _pixel(image)
+    comptime for k in range(CDIM):
+        image[c, i, j, k] = image[c, i, j, k].clamp(0.0, 1.0)
 
 
 # ---------------------------------------------------------------------------

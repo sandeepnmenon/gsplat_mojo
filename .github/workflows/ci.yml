@@ -33,18 +33,16 @@ jobs:
           locked: true
       - name: Check formatting
         run: |
-          pixi run mojo format gsplat_kernels tests
+          pixi run mojo format gsplat_kernels tests *.mojo
           git diff --exit-code
-      - name: Check the JPEG and PNG decoders
-        run: pixi run images
+      - name: Check reading and writing photos
+        run: pixi run test-images
       - name: Compile for each GPU family
         run: |
           for gpu in sm_89 gfx942 gfx1100 gfx1201 metal:4; do
-            for test in colmap_test forward_test gradient_test intersect_test \
-                        loss_test primitives_test sizes_test sh_test \
-                        strategy_test train_test render_ply; do
-              echo "== $gpu $test"
+            for file in train.mojo render.mojo tests/*_test.mojo; do
+              echo "== $gpu $file"
               pixi run mojo build --target-accelerator "$gpu" \
-                -I . -I tests "tests/$test.mojo" -o "$RUNNER_TEMP/$test"
+                -I . -I tests "$file" -o "$RUNNER_TEMP/program"
             done
           done

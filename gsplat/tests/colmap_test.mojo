@@ -7,46 +7,19 @@ gaussians made from it.
 
 from std.math import exp, log, sqrt
 from std.os import makedirs
-from std.sys import size_of
 from std.tempfile import TemporaryDirectory
 from max.gpu.host import DeviceContext
 
 from gsplat_kernels.colmap import Scene, load_colmap
-from gsplat_kernels.image import load_image
+from gsplat_kernels.image import RgbImage, load_image, save_png
 from gsplat_kernels.model import GaussianModel
 from gsplat_kernels.spherical_harmonics import SH_C0
 from scene import rnd
+from writer import Writer
 
 comptime DATA = "tests/data/"
 comptime N_POINTS = 700
 comptime HALF = 0.7071067811865476  # sin and cos of 45 degrees
-
-
-struct Writer(Movable):
-    """Little-endian values, one after another."""
-
-    var data: List[UInt8]
-
-    def __init__(out self):
-        self.data = []
-
-    def add[dtype: DType](mut self, value: Scalar[dtype]):
-        var one = [value]
-        var bytes = one.unsafe_ptr().unsafe_bitcast[UInt8]()
-        for i in range(size_of[Scalar[dtype]]()):
-            self.data.append(bytes.unsafe_offset(i)[])
-
-    def add_all(mut self, values: List[Float64]):
-        for value in values:
-            self.add(value)
-
-    def add_text(mut self, text: String):
-        self.data.extend(text.as_bytes())
-        self.data.append(0)
-
-    def save(self, path: String) raises:
-        with open(path, "w") as f:
-            f.write_bytes(self.data)
 
 
 def write_cameras(path: String, model_of_second: Int32) raises:
@@ -206,6 +179,15 @@ def check_downscale(folder: String, full: Scene) raises:
                 var got = Float64(view.pixels[(y * 11 + x) * 3 + c])
                 if not abs(got - total / 16.0) <= 0.5:
                     raise Error(t"downscale: pixel {x}, {y} is {got}")
+
+    # Photos larger than 1600 pixels are shrunk without being asked for.
+    save_png(
+        folder + "/photos/b.jpg",
+        RgbImage(3, 3201, List[UInt8](length=3 * 3201 * 3, fill=9)),
+    )
+    ref tall = load_colmap(folder, images="photos").views[1]
+    if tall.width != 1 or tall.height != 1067:
+        raise Error(t"automatic downscale: {tall.width} x {tall.height}")
     print("downscale: every pixel is the average of its square")
 
 

@@ -177,5 +177,6 @@ cython_debug/
 *.ppm
 # gsplat build + render artifacts
 gsplat/.pixi/
-render.ppm
-sample_scene.ply
+*.ply
+render.png
+renders/

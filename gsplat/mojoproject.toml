@@ -6,18 +6,25 @@ platforms = ["linux-64"]
 version = "0.1.0a0"
 
 [tasks]
-colmap = "mojo run -I . -I tests tests/colmap_test.mojo"
-forward = "mojo run -I . -I tests tests/forward_test.mojo"
-gradients = "mojo run -I . -I tests tests/gradient_test.mojo"
-images = "mojo run -I . -I tests tests/image_test.mojo"
-intersect = "mojo run -I . -I tests tests/intersect_test.mojo"
-loss = "mojo run -I . -I tests tests/loss_test.mojo"
-primitives = "mojo run -I . -I tests tests/primitives_test.mojo"
-render-ply = "mojo run -I . -I tests tests/render_ply.mojo"
-sh = "mojo run -I . -I tests tests/sh_test.mojo"
-sizes = "mojo run -I . -I tests tests/sizes_test.mojo"
-strategy = "mojo run -I . -I tests tests/strategy_test.mojo"
-train = "mojo run -I . -I tests tests/train_test.mojo"
+# Paths given to the commands are relative to where they are typed.
+train = { cmd = "cd $INIT_CWD && $PIXI_PROJECT_ROOT/build/train", depends-on = ["build-train"] }
+render = { cmd = "cd $INIT_CWD && $PIXI_PROJECT_ROOT/build/render", depends-on = ["build-render"] }
+build-train = { cmd = "mkdir -p build && mojo build -I . train.mojo -o build/train", inputs = ["train.mojo", "options.mojo", "gsplat_kernels/*.mojo"], outputs = ["build/train"] }
+build-render = { cmd = "mkdir -p build && mojo build -I . render.mojo -o build/render", inputs = ["render.mojo", "options.mojo", "gsplat_kernels/*.mojo"], outputs = ["build/render"] }
+
+test-colmap = "mojo run -I . -I tests tests/colmap_test.mojo"
+test-forward = "mojo run -I . -I tests tests/forward_test.mojo"
+test-gradients = "mojo run -I . -I tests tests/gradient_test.mojo"
+test-images = "mojo run -I . -I tests tests/image_test.mojo"
+test-intersect = "mojo run -I . -I tests tests/intersect_test.mojo"
+test-loss = "mojo run -I . -I tests tests/loss_test.mojo"
+test-optimizer = "mojo run -I . -I tests tests/optimizer_test.mojo"
+test-ply = "mojo run -I . -I tests tests/ply_test.mojo"
+test-primitives = "mojo run -I . -I tests tests/primitives_test.mojo"
+test-sh = "mojo run -I . -I tests tests/sh_test.mojo"
+test-sizes = "mojo run -I . -I tests tests/sizes_test.mojo"
+test-strategy = "mojo run -I . -I tests tests/strategy_test.mojo"
+test-train = "mojo run -I . -I tests tests/trainer_test.mojo"
 
 [dependencies]
 max-core = "==27.1.0.dev2026122405"
