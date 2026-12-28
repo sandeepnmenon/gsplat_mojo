@@ -17,7 +17,8 @@ same steps in reverse. A training step reads like PyTorch:
     optimizer.step(ctx)
 """
 
-from std.math import ceildiv, exp
+from std.math import ceildiv, exp, log
+from std.utils.numerics import max_finite
 from max.gpu import block_idx, global_idx
 from max.gpu.host import DeviceBuffer, DeviceContext
 from layout import Idx, ImmTileTensor, MutTileTensor, TileTensor, row_major
@@ -29,14 +30,19 @@ from gsplat_kernels.config import (
     LayoutCHW3,
     LayoutCN,
     LayoutN,
+    LayoutN3,
 )
 from gsplat_kernels.intersect import TileBins
 from gsplat_kernels.optim import Parameter, zeros_like
 from gsplat_kernels.render import render, render_backward
 from gsplat_kernels.spherical_harmonics import (
+    SH_C0,
     compute_colors_from_sh,
     sh_backward,
 )
+from gsplat_kernels.vec import Vec3
+
+comptime INITIAL_OPACITY: Float32 = 0.1
 
 
 @fieldwise_init
@@ -79,6 +85,56 @@ struct GaussianModel(Movable):
     var log_scales: Parameter  # [N, 3]
     var logit_opacities: Parameter  # [N]
     var sh: Parameter  # [N, K, 3]
+
+    @staticmethod
+    def from_points(
+        ctx: DeviceContext,
+        positions: List[Float32],  # [N, 3]
+        colors: List[Float32],  # [N, 3], in [0, 1]
+        max_sh_degree: Int = 3,
+    ) raises -> GaussianModel:
+        """The reference trainer's start: one faint ball per point.
+
+        Each is as large as the typical distance to its three nearest
+        neighbours. `sh_degree` starts at 0, the plain colour; raise it, up to
+        `max_sh_degree`, as training goes on.
+        """
+        var n = len(positions) // 3
+        if len(positions) != n * 3 or len(colors) != n * 3:
+            raise Error("from_points: need three values per point")
+        if n < 4:
+            raise Error("from_points: need at least four points")
+        var means = Parameter(ctx, positions)
+
+        var log_scales = Parameter(ctx, n * 3)
+        ctx.enqueue_function[neighbour_scale_kernel](
+            TileTensor(means.data, row_major(n, Idx[3])).as_imm(),
+            TileTensor(log_scales.data, row_major(n, Idx[3])),
+            grid_dim=ceildiv(n, TPB),
+            block_dim=TPB,
+        )
+
+        var n_coeffs = (max_sh_degree + 1) * (max_sh_degree + 1)
+        var quats: List[Float32] = []
+        var sh = List[Float32](length=n * n_coeffs * CDIM, fill=0.0)
+        for g in range(n):
+            quats.extend([Float32(0.0), 0.0, 0.0, 1.0])
+            for k in range(CDIM):
+                sh[g * n_coeffs * CDIM + k] = (
+                    colors[g * CDIM + k] - 0.5
+                ) / SH_C0
+        var logits = List[Float32](
+            length=n, fill=log(INITIAL_OPACITY / (1.0 - INITIAL_OPACITY))
+        )
+        return GaussianModel(
+            n,
+            0,
+            means^,
+            Parameter(ctx, quats),
+            log_scales^,
+            Parameter(ctx, logits),
+            Parameter(ctx, sh),
+        )
 
     def render(
         self, ctx: DeviceContext, cameras: Cameras
@@ -192,6 +248,41 @@ struct GaussianModel(Movable):
             grid_dim=ceildiv(n, TPB),
             block_dim=TPB,
         )
+
+
+def neighbour_scale_kernel(
+    means: ImmTileTensor[DTYPE, LayoutN3, ImmUnsafeUntrackedOrigin],
+    log_scales: MutTileTensor[DTYPE, LayoutN3, MutUnsafeUntrackedOrigin],
+):
+    """Log of the root mean square distance to the three nearest points.
+
+    Compares every pair of points, which a GPU does quickly enough for the
+    point clouds COLMAP makes.
+    """
+    comptime assert means.flat_rank == 2
+    comptime assert log_scales.flat_rank == 2
+    var g = global_idx.x
+    var n = Int(means.dim[0]())
+    if g >= n:
+        return
+    var mean = Vec3(means[g, 0], means[g, 1], means[g, 2])
+    # Squared distances, a <= b <= c.
+    var a = max_finite[DTYPE]()
+    var b = a
+    var c = a
+    for j in range(n):
+        if j == g:
+            continue
+        var other = Vec3(means[j, 0], means[j, 1], means[j, 2])
+        var d = (other - mean).length_squared()
+        if d < c:
+            c = max(d, b)
+            b = max(min(d, b), a)
+            a = min(d, a)
+    # Points in the same place still get some size.
+    var mean_squared = max((a + b + c) / 3.0, 1e-7)
+    comptime for k in range(3):
+        log_scales[g, k] = 0.5 * log(mean_squared)
 
 
 def exp_kernel(

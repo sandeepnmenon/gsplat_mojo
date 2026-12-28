@@ -4,8 +4,9 @@
 **train and render splats on any GPU from one codebase**: posed images in,
 `.ply` out, in pure Mojo, with no CUDA, Python or PyTorch to install.
 
-**Status: early.** Rendering works, and so does training on a small synthetic
-scene. Training from photos is not written yet. See the [roadmap](ROADMAP.md).
+**Status: early.** Rendering works, and so does training from photos, but only
+with a fixed number of gaussians and without a ready-made command yet. See the
+[roadmap](ROADMAP.md).
 
 ![A torus knot over a checkered floor, 300k gaussians](assets/render_preview.png)
 
@@ -42,7 +43,7 @@ image gradient -> rasterize backward -> project backward
 
 | Path | Contents |
 |---|---|
-| `gsplat/gsplat_kernels/` | The Mojo package: loader, renderer, gradients, losses, optimizer |
+| `gsplat/gsplat_kernels/` | The Mojo package: loaders, renderer, gradients, losses, optimizer |
 | `gsplat/tests/` | Self-checking programs, one per stage |
 
 `render()` and `render_backward()` in `gsplat_kernels/render.mojo` are the
@@ -63,10 +64,22 @@ the median gaussian differs by less than 0.01%.
 
 ### Training
 
-The training code follows PyTorch's names and structure. There is no autograd:
-each loss also writes its gradient, and `model.backward` carries it on.
+A scene comes from [COLMAP](https://colmap.github.io): undistorted JPEG photos
+and a `sparse/0` folder, which is also how the Mip-NeRF 360 and Tanks and
+Temples scenes are published. The training code follows PyTorch's names and
+structure. There is no autograd: each loss also writes its gradient, and
+`model.backward` carries it on.
 
 ```mojo
+var scene = load_colmap("garden", images="images_8")
+var model = GaussianModel.from_points(
+    ctx, scene.points.positions, scene.points.colors
+)
+
+# One step, on view i:
+var cameras = scene.views[i].cameras(ctx)
+var target = scene.views[i].target(ctx)
+var shape = cameras.image_shape()
 optimizer.zero_grad()
 var output = model.render(ctx, cameras)
 var loss = image_loss(
@@ -79,9 +92,14 @@ model.backward(ctx, output)
 optimizer.step(ctx)
 ```
 
-`tests/train_test.mojo` is a complete example. It starts from 400 displaced grey
-balls and trains on six images of a synthetic scene; a view it never saw goes
-from 18 to about 50 dB PSNR. The number of gaussians stays fixed for now.
+`tests/train_test.mojo` is a complete example on a small synthetic scene.
+
+The number of gaussians stays fixed for now. On the Mip-NeRF 360 garden scene at
+648x420, 2,000 steps from COLMAP's 138,766 points reach 25.39 dB PSNR on the 24
+photos held out. The same run with gsplat 1.6.0 and PyTorch also gives 25.39 dB.
+
+Photos must be baseline JPEG, the usual kind; PNG and progressive JPEG are not
+supported yet.
 
 ## Checks
 
@@ -89,9 +107,11 @@ Each program compares the GPU with an independent reference and exits non-zero
 on a mismatch. Run from `gsplat/`:
 
 ```bash
+pixi run colmap       # COLMAP scene and first gaussians: known values
 pixi run forward      # rasterizer: closed form, float64 reference, hard cases
 pixi run gradients    # backward pass: finite differences in float64
 pixi run intersect    # binning and depth order: serial reference
+pixi run jpeg         # JPEG decoder: libjpeg-turbo's pixels; needs no GPU
 pixi run loss         # L1 and SSIM: float64 reference, PyTorch values
 pixi run primitives   # prefix sum and radix sort: serial host versions
 pixi run sizes        # image sizes: float64 reference; cameras; 1.5M gaussians
