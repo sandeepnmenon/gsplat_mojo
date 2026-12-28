@@ -5,13 +5,20 @@ full 11 x 11 window at every pixel, and their gradients with finite differences
 of it. One case is also compared with values from PyTorch.
 """
 
-from std.math import exp
+from std.math import exp, log10
 from max.gpu.host import DeviceContext
 from layout import Idx, TileTensor, row_major
 
 from gsplat_kernels.config import CDIM
-from gsplat_kernels.losses import image_loss, l1_loss, ssim
-from device_scene import ALREADY_THERE, upload
+from gsplat_kernels.losses import (
+    clamp_image,
+    image_loss,
+    l1_loss,
+    psnr,
+    ssim,
+)
+from gsplat_kernels.optim import upload
+from device_scene import ALREADY_THERE
 from refmath import widen
 from scene import rnd
 
@@ -227,6 +234,30 @@ def check_images(ctx: DeviceContext, c: Int, h: Int, w: Int) raises -> Losses:
     return losses^
 
 
+def check_psnr(ctx: DeviceContext) raises:
+    """Of a render with values outside [0, 1], limited to that first."""
+    var images = Images(2, 23, 37)
+    var squares = 0.0
+    var n_outside = 0
+    for i in range(len(images.image)):
+        images.image[i] = 1.4 * images.image[i] - 0.2
+        n_outside += Int(not 0.0 <= images.image[i] <= 1.0)
+        var x = Float64(images.image[i]).clamp(0.0, 1.0)
+        squares += (x - Float64(images.target[i])) ** 2
+    if n_outside < 100:
+        raise Error("PSNR: the image has too few values to limit")
+    var shape = row_major(2, 23, 37, Idx[CDIM])
+    var image = upload(ctx, images.image)
+    var target = upload(ctx, images.target)
+    clamp_image(ctx, TileTensor(image, shape))
+    var got = psnr(ctx, TileTensor(image, shape), TileTensor(target, shape))
+    check(
+        "PSNR",
+        Float32(got),
+        -10.0 * log10(squares / Float64(len(images.image))),
+    )
+
+
 def main() raises:
     var ctx = DeviceContext()
     var losses = check_images(ctx, 1, 23, 37)
@@ -234,4 +265,5 @@ def main() raises:
     check("SSIM, PyTorch", losses.ssim, TORCH_SSIM)
     _ = check_images(ctx, 3, 14, 19)
     _ = check_images(ctx, 2, 4, 7)  # smaller than the window
+    check_psnr(ctx)
     print("PASS: losses and gradients match the float64 reference")

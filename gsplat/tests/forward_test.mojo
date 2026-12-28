@@ -20,7 +20,7 @@ from std.math import ceildiv, exp
 from std.sys import has_accelerator
 from max.gpu.host import DeviceContext
 
-from device_scene import DeviceScene, upload
+from device_scene import DeviceScene
 from gsplat_kernels.config import (
     CDIM,
     DTYPE,
@@ -30,6 +30,7 @@ from gsplat_kernels.config import (
     TILE,
     T_EPS,
 )
+from gsplat_kernels.optim import upload
 from gsplat_kernels.vec import Vec3, Vec4
 from refmath import HostImage, project_splat
 from scene import (

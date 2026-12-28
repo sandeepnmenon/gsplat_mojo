@@ -17,7 +17,7 @@ same steps in reverse. A training step reads like PyTorch:
     optimizer.step(ctx)
 """
 
-from std.math import ceildiv, exp, log
+from std.math import ceildiv, exp, log, pi, tan
 from std.utils.numerics import max_finite
 from max.gpu import block_idx, global_idx
 from max.gpu.host import DeviceBuffer, DeviceContext
@@ -32,8 +32,9 @@ from gsplat_kernels.config import (
     LayoutN,
     LayoutN3,
 )
+from gsplat_kernels.image import RgbImage
 from gsplat_kernels.intersect import TileBins
-from gsplat_kernels.optim import Parameter, zeros_like
+from gsplat_kernels.optim import Parameter, upload, zeros_like
 from gsplat_kernels.render import render, render_backward
 from gsplat_kernels.spherical_harmonics import (
     SH_C0,
@@ -58,6 +59,40 @@ struct Cameras(Copyable, Movable):
     def image_shape(self) -> LayoutCHW3:
         return row_major(self.count, self.height, self.width, Idx[CDIM])
 
+    @staticmethod
+    def look_at(
+        ctx: DeviceContext,
+        eye: Vec3,
+        target: Vec3,
+        width: Int,
+        height: Int,
+        fov: Float32 = 60.0,  # degrees across the longer side of the image
+        up: Vec3 = Vec3(0.0, -1.0, 0.0),  # as in most scenes from COLMAP
+    ) raises -> Cameras:
+        """One camera at `eye`, with `target` in the middle of its image."""
+        var forward = target - eye
+        var right = forward.cross(up)
+        if not right.length() > 1e-6 * forward.length():
+            raise Error("look_at: the camera looks straight along `up`")
+        forward = forward.unit_vector()
+        right = right.unit_vector()
+        var down = forward.cross(right)
+        var viewmat: List[Float32] = []
+        for axis in [right, down, forward]:
+            viewmat.extend([axis.x(), axis.y(), axis.z(), -axis.dot(eye)])
+        viewmat.extend([Float32(0.0), 0.0, 0.0, 1.0])
+
+        var size = Float32(max(width, height))
+        var focal = size / (2.0 * tan(fov * Float32(pi) / 360.0))
+        # fmt: off
+        var k: List[Float32] = [
+            focal, 0.0, Float32(width) / 2.0,
+            0.0, focal, Float32(height) / 2.0,
+            0.0, 0.0, 1.0,
+        ]
+        # fmt: on
+        return Cameras(1, width, height, upload(ctx, viewmat), upload(ctx, k))
+
 
 @fieldwise_init
 struct RenderOutput(Movable):
@@ -77,6 +112,16 @@ struct RenderOutput(Movable):
     # [C, N, 2], by the projected centres; `backward` fills it in.
     var grad_means2d: Optional[DeviceBuffer[DTYPE]]
 
+    def to_rgb(self) raises -> RgbImage:
+        """The first camera's image, in 8 bits, ready for `save_png`."""
+        var width = self.cameras.width
+        var height = self.cameras.height
+        var pixels = List[UInt8](capacity=width * height * CDIM)
+        with self.image.data.map_to_host() as values:
+            for i in range(width * height * CDIM):
+                pixels.append(UInt8(values[i].clamp(0.0, 1.0) * 255.0 + 0.5))
+        return RgbImage(width, height, pixels^)
+
 
 @fieldwise_init
 struct GaussianModel(Movable):
@@ -87,6 +132,15 @@ struct GaussianModel(Movable):
     var log_scales: Parameter  # [N, 3]
     var logit_opacities: Parameter  # [N]
     var sh: Parameter  # [N, K, 3]
+
+    def parameters(self) -> List[Parameter]:
+        return [
+            self.means.copy(),
+            self.quats.copy(),
+            self.log_scales.copy(),
+            self.logit_opacities.copy(),
+            self.sh.copy(),
+        ]
 
     @staticmethod
     def from_points(

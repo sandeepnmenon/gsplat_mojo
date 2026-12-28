@@ -30,16 +30,25 @@ def check_adam(ctx: DeviceContext) raises:
     """Six steps with changing gradients and one decaying learning rate."""
     var p = Parameter(ctx, [Float32(1.0), -2.0, 0.5, 3.0])
     var q = Parameter(ctx, [Float32(0.25), 4.0])
+    # The same as `p`, except that every second value learns 5 times slower.
+    var r = Parameter(ctx, [Float32(1.0), -2.0, 0.5, 3.0])
     var optimizer = Adam(
-        ctx, [ParamGroup(p.copy(), 0.1), ParamGroup(q.copy(), 0.01)], eps=1e-15
+        ctx,
+        [
+            ParamGroup(p, 0.1),
+            ParamGroup(q, 0.01),
+            ParamGroup(r, 0.1, row_size=2, n_first=1, lr_rest=0.02),
+        ],
+        eps=1e-15,
     )
     for step in range(6):
         optimizer.zero_grad()
-        with p.grad.map_to_host() as host:
-            for i in range(4):
-                host[i] += Float32(
-                    sin(Float64(step + i)) * 10.0 ** Float64(i - 2)
-                )
+        for param in [p.copy(), r.copy()]:
+            with param.grad.map_to_host() as host:
+                for i in range(4):
+                    host[i] += Float32(
+                        sin(Float64(step + i)) * 10.0 ** Float64(i - 2)
+                    )
         with q.grad.map_to_host() as host:
             for i in range(2):
                 host[i] += Float32(cos(Float64(step + i)))
@@ -54,6 +63,10 @@ def check_adam(ctx: DeviceContext) raises:
         3.14093876,
         0.234424978,
         3.99189615,
+        0.745441079,
+        -2.0 + (-2.28672194 + 2.0) / 5.0,
+        0.39563328,
+        3.0 + (3.14093876 - 3.0) / 5.0,
     ]
     var got: List[Float32] = []
     with p.data.map_to_host() as host:
@@ -62,7 +75,10 @@ def check_adam(ctx: DeviceContext) raises:
     with q.data.map_to_host() as host:
         for i in range(2):
             got.append(host[i])
-    for i in range(6):
+    with r.data.map_to_host() as host:
+        for i in range(4):
+            got.append(host[i])
+    for i in range(10):
         if not abs(got[i] - expected[i]) <= 1e-6:
             raise Error(t"Adam: {got[i]} where PyTorch has {expected[i]}")
     print("Adam: matches PyTorch over 6 steps")
@@ -96,13 +112,7 @@ def check_gradients(ctx: DeviceContext) raises:
     _ = loss_and_gradient(ctx, model, cameras, target)
 
     var names = ["means", "quats", "log_scales", "logit_opacities", "sh"]
-    var params = [
-        model.means.copy(),
-        model.quats.copy(),
-        model.log_scales.copy(),
-        model.logit_opacities.copy(),
-        model.sh.copy(),
-    ]
+    var params = model.parameters()
     var all_slopes: List[List[Float32]] = []
     for param in params:
         var slopes: List[Float32] = []

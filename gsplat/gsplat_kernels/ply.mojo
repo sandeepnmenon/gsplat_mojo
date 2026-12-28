@@ -1,265 +1,168 @@
-"""Loader for INRIA-format 3D Gaussian Splatting PLY files.
+"""Saves and loads gaussians in the `.ply` format of the original 3DGS trainer.
 
-Handles `format binary_little_endian` with all-float32 vertex properties,
-which is what the reference 3DGS trainer emits. The header is parsed straight
-out of the byte buffer rather than via `String`, since the file as a whole is
-not valid UTF-8.
-
-The stored values are not the rendering parameters -- the trainer keeps them
-in unconstrained form so they can be optimized freely. This undoes that:
-
-  * `opacity`   is a logit          -> sigmoid
-  * `scale_i`   is log-scale        -> exp
-  * `f_dc_i`    is the order-0 SH   -> C0 * f_dc + 0.5
-  * `rot_*`     is (w, x, y, z)     -> reordered to (x, y, z, w) and normalized
-
-That last one matters: the file's quaternion convention is not the one
-`quat_to_rotmat` uses, and getting it wrong silently rotates every gaussian.
+It is what splat viewers and editors read. Values are stored as they are
+trained, as log scales and logit opacities, so a saved model loads back exactly.
+Two things differ from `GaussianModel`: rotations are (w, x, y, z), and the
+colour coefficients above degree 0 are stored channel by channel.
 """
 
-from std.math import exp, sqrt
+from std.sys import size_of
+from max.gpu.host import DeviceContext
 
-comptime SH_C0: Float32 = 0.28209479177387814  # order-0 spherical harmonic
-
-# Vertex properties we care about, in the slot order used below.
-comptime P_X = 0
-comptime P_Y = 1
-comptime P_Z = 2
-comptime P_DC0 = 3
-comptime P_DC1 = 4
-comptime P_DC2 = 5
-comptime P_OPACITY = 6
-comptime P_SCALE0 = 7
-comptime P_SCALE1 = 8
-comptime P_SCALE2 = 9
-comptime P_ROT0 = 10
-comptime P_ROT1 = 11
-comptime P_ROT2 = 12
-comptime P_ROT3 = 13
-comptime N_WANTED = 14
-
-comptime WANTED_NAMES = StaticString(
-    "x|y|z|f_dc_0|f_dc_1|f_dc_2|opacity|scale_0|scale_1|scale_2|"
-    "rot_0|rot_1|rot_2|rot_3|"
-)
+from gsplat_kernels.model import GaussianModel
+from gsplat_kernels.optim import Parameter
 
 
-@fieldwise_init
-struct PlyGaussians(Movable):
-    """Render-ready gaussian parameters, flattened per attribute."""
+def save_ply(path: String, model: GaussianModel) raises:
+    var n = model.count
+    var n_coeffs = len(model.sh.data) // (n * 3)
+    # The original viewer needs this order, and the normals, which are zero.
+    var names: List[String] = ["x", "y", "z", "nx", "ny", "nz"]
+    names.extend(["f_dc_0", "f_dc_1", "f_dc_2"])
+    for i in range((n_coeffs - 1) * 3):
+        names.append(String("f_rest_", i))
+    names.extend(["opacity", "scale_0", "scale_1", "scale_2"])
+    names.extend(["rot_0", "rot_1", "rot_2", "rot_3"])
 
-    var count: Int
-    var means: List[Float32]  # 3 per gaussian
-    var quats: List[Float32]  # 4 per gaussian, (x, y, z, w), normalized
-    var scales: List[Float32]  # 3 per gaussian, linear
-    var colors: List[Float32]  # 3 per gaussian, in [0, 1] — the degree-0 view
-    var opacities: List[Float32]  # 1 per gaussian, in [0, 1]
-    var sh: List[Float32]  # sh_coeffs * 3 per gaussian, raw coefficients
-    var sh_coeffs: Int  # (degree + 1)^2
-    var sh_degree: Int
+    var header = String("ply\nformat binary_little_endian 1.0\n")
+    header += String("element vertex ", n, "\n")
+    var column_of = Dict[String, Int]()
+    for name in names:
+        column_of[name] = len(column_of)
+        header += String("property float ", name, "\n")
+    header += "end_header\n"
+
+    var row_size = len(names)
+    var rows = List[Float32](length=n * row_size, fill=0.0)
+    var params = model.parameters()
+    var stored_as = _property_names(n_coeffs)
+    for p in range(len(params)):
+        ref properties = stored_as[p]
+        var width = len(properties)
+        with params[p].data.map_to_host() as values:
+            for k in range(width):
+                var column = column_of[properties[k]]
+                for g in range(n):
+                    rows[g * row_size + column] = values[g * width + k]
+
+    with open(path, "w") as f:
+        f.write(header)
+        f.write_bytes(
+            Span(
+                unsafe_ptr=rows.unsafe_ptr().unsafe_bitcast[UInt8](),
+                length=len(rows) * size_of[Float32](),
+            )
+        )
 
 
-def _find_header_end(raw: List[UInt8]) raises -> Int:
-    """Byte offset just past the "end_header\n" line."""
-    comptime needle = StaticString("end_header")
-    var nb = needle.as_bytes()
-    var limit = len(raw) - needle.byte_length()
-    if limit > 65536:
-        limit = 65536  # the header is tiny; do not scan a 22 MB payload
-    for i in range(limit):
-        var hit = True
-        for k in range(needle.byte_length()):
-            if raw[i + k] != nb[k]:
-                hit = False
-                break
-        if hit:
-            var j = i + needle.byte_length()
-            while j < len(raw) and raw[j] != UInt8(10):  # newline
-                j += 1
-            return j + 1
-    raise Error("ply: no end_header found in the first 64 KiB")
-
-
-def load_ply(path: String) raises -> PlyGaussians:
-    var raw: List[UInt8]
+def load_ply(ctx: DeviceContext, path: String) raises -> GaussianModel:
+    var data: List[UInt8]
     with open(path, "r") as f:
-        raw = f.read_bytes()
+        data = f.read_bytes()
 
-    var payload_start = _find_header_end(raw)
-
-    # The header is ASCII, so it is safe to lift into a String and parse
-    # there; the payload after it is not valid UTF-8 and stays as bytes.
-    var header = String("")
-    for i in range(payload_start):
-        header += chr(Int(raw[i]))
-
-    var n_verts = 0
-    var n_props = 0
-    var saw_binary_le = False
-    var index_of_slot = List[Int]()
-    for _ in range(N_WANTED):
-        index_of_slot.append(-1)
-    var wanted = WANTED_NAMES.split("|")
-    # f_rest_<k> holds the higher-order SH coefficients, if the file has any.
-    var frest_index = List[Int]()
-
-    for line_slice in header.split("\n"):
-        var line = String(line_slice).strip()
-        if line.byte_length() == 0:
+    # The header is lines of text.
+    var n = 0
+    var column_of = Dict[String, Int]()
+    var start = 0
+    var is_binary = False
+    var element = String("")
+    while True:
+        var line_start = start
+        while start < len(data) and data[start] != UInt8(ord("\n")):
+            start += 1
+        if start == len(data):
+            raise Error(t"{path}: not a PLY file, or its header is cut short")
+        var line = String(from_utf8=data[line_start:start])
+        start += 1
+        var words = line.split()
+        if line_start == 0 and line.strip() != "ply":
+            raise Error(t"{path}: not a PLY file")
+        if len(words) == 0:
             continue
-        var tok = line.split(" ")
-        if len(tok) == 0:
-            continue
-        var head = String(tok[0])
-        if head == "format":
-            if len(tok) > 1 and String(tok[1]) == "binary_little_endian":
-                saw_binary_le = True
-        elif head == "element":
-            if len(tok) > 2 and String(tok[1]) == "vertex":
-                n_verts = Int(String(tok[2]))
-        elif head == "property":
-            if len(tok) < 3 or String(tok[1]) != "float":
-                raise Error(
-                    "ply: only all-float32 vertex properties are supported,"
-                    " got: "
-                    + line
-                )
-            var name = String(tok[2])
-            for slot in range(len(wanted)):
-                if String(wanted[slot]) == name:
-                    index_of_slot[slot] = n_props
-            if name.startswith("f_rest_"):
-                var k = Int(String(name.removeprefix("f_rest_")))
-                while len(frest_index) <= k:
-                    frest_index.append(-1)
-                frest_index[k] = n_props
-            n_props += 1
-        elif head == "end_header":
+        if words[0] == "end_header":
             break
+        elif words[0] == "format":
+            is_binary = len(words) > 1 and words[1] == "binary_little_endian"
+        elif words[0] == "element" and len(words) == 3:
+            if words[1] == "vertex" and element != "":
+                raise Error(t"{path}: vertices must come first")
+            element = String(words[1])
+            if element == "vertex":
+                n = Int(words[2])
+        elif words[0] == "property" and element == "vertex":
+            if len(words) != 3 or (
+                words[1] != "float" and words[1] != "float32"
+            ):
+                raise Error(t"{path}: not a float property: '{line}'")
+            column_of[String(words[2])] = len(column_of)
+    if not is_binary:
+        raise Error(t"{path}: only binary_little_endian files are supported")
 
-    if payload_start < 0:
-        raise Error("ply: no end_header")
-    if not saw_binary_le:
-        raise Error("ply: only binary_little_endian is supported")
-    if n_verts <= 0:
-        raise Error("ply: no vertices")
-    for slot in range(N_WANTED):
-        if index_of_slot[slot] < 0:
-            raise Error("ply: file is missing a required 3DGS property")
-
-    var need = payload_start + n_verts * n_props * 4
-    if need > len(raw):
-        raise Error("ply: payload is shorter than the header claims")
-    if payload_start % 4 != 0:
-        raise Error("ply: payload is not 4-byte aligned")
-
-    # Higher-order SH is optional. The trainer writes features_rest as
-    # [N, 3, K-1] flattened, i.e. channel-major, so f_rest_i belongs to
-    # channel i // (K-1) at coefficient 1 + i % (K-1).
-    var n_frest = len(frest_index)
-    if n_frest % 3 != 0:
-        raise Error("ply: f_rest_* count is not a multiple of 3")
-    for i in range(n_frest):
-        if frest_index[i] < 0:
-            raise Error("ply: f_rest_* indices are not contiguous")
-    var rest_per_channel = n_frest // 3
-    var sh_coeffs = rest_per_channel + 1
+    var n_coeffs = 1
+    while String("f_rest_", (n_coeffs - 1) * 3) in column_of:
+        n_coeffs += 1
     var sh_degree = 0
-    while (sh_degree + 1) * (sh_degree + 1) < sh_coeffs:
+    while (sh_degree + 1) * (sh_degree + 1) < n_coeffs:
         sh_degree += 1
-    if (sh_degree + 1) * (sh_degree + 1) != sh_coeffs:
-        raise Error("ply: f_rest_* count does not form a whole SH degree")
+    if (sh_degree + 1) * (sh_degree + 1) != n_coeffs:
+        raise Error(t"{path}: the f_rest properties are not a whole SH degree")
+    var row_bytes = len(column_of) * size_of[Float32]()
+    if n < 1 or n > (len(data) - start) // max(row_bytes, 1):
+        raise Error(t"{path}: too short for {n} gaussians")
 
-    # x86 and the file are both little-endian, so the payload can be read as
-    # float32 directly.
-    var fp = raw.unsafe_ptr().unsafe_bitcast[Float32]()
-    var base_f = payload_start // 4
-
-    var means = List[Float32](capacity=n_verts * 3)
-    var quats = List[Float32](capacity=n_verts * 4)
-    var scales = List[Float32](capacity=n_verts * 3)
-    var colors = List[Float32](capacity=n_verts * 3)
-    var opacities = List[Float32](capacity=n_verts)
-    var sh = List[Float32](capacity=n_verts * sh_coeffs * 3)
-
-    var ix = index_of_slot[P_X]
-    var iy = index_of_slot[P_Y]
-    var iz = index_of_slot[P_Z]
-    var idc0 = index_of_slot[P_DC0]
-    var idc1 = index_of_slot[P_DC1]
-    var idc2 = index_of_slot[P_DC2]
-    var iop = index_of_slot[P_OPACITY]
-    var is0 = index_of_slot[P_SCALE0]
-    var is1 = index_of_slot[P_SCALE1]
-    var is2 = index_of_slot[P_SCALE2]
-    var ir0 = index_of_slot[P_ROT0]
-    var ir1 = index_of_slot[P_ROT1]
-    var ir2 = index_of_slot[P_ROT2]
-    var ir3 = index_of_slot[P_ROT3]
-
-    for v in range(n_verts):
-        var b = base_f + v * n_props
-
-        means.append(fp.unsafe_offset(b + ix)[])
-        means.append(fp.unsafe_offset(b + iy)[])
-        means.append(fp.unsafe_offset(b + iz)[])
-
-        # log-scale -> linear
-        scales.append(exp(fp.unsafe_offset(b + is0)[]))
-        scales.append(exp(fp.unsafe_offset(b + is1)[]))
-        scales.append(exp(fp.unsafe_offset(b + is2)[]))
-
-        # (w, x, y, z) in the file -> (x, y, z, w) here, normalized
-        var qw = fp.unsafe_offset(b + ir0)[]
-        var qx = fp.unsafe_offset(b + ir1)[]
-        var qy = fp.unsafe_offset(b + ir2)[]
-        var qz = fp.unsafe_offset(b + ir3)[]
-        var qn = sqrt(qw * qw + qx * qx + qy * qy + qz * qz)
-        if qn <= 0.0:
-            qx = 0.0
-            qy = 0.0
-            qz = 0.0
-            qw = 1.0
-            qn = 1.0
-        quats.append(qx / qn)
-        quats.append(qy / qn)
-        quats.append(qz / qn)
-        quats.append(qw / qn)
-
-        # Raw SH coefficients, coefficient-major: [coeff][channel].
-        sh.append(fp.unsafe_offset(b + idc0)[])
-        sh.append(fp.unsafe_offset(b + idc1)[])
-        sh.append(fp.unsafe_offset(b + idc2)[])
-        for c in range(rest_per_channel):
-            for ch in range(3):
-                sh.append(
-                    fp.unsafe_offset(
-                        b + frest_index[ch * rest_per_channel + c]
-                    )[]
+    var params: List[Parameter] = []
+    for properties in _property_names(n_coeffs):
+        var width = len(properties)
+        var param = Parameter(ctx, n * width)
+        with param.data.map_to_host() as values:
+            for k in range(width):
+                if properties[k] not in column_of:
+                    raise Error(
+                        t"{path}: no property {properties[k]}, so this is not"
+                        t" a gaussian splat"
+                    )
+                # The header can have any length, so nothing is aligned.
+                var column = (
+                    data.unsafe_ptr()
+                    .unsafe_offset(start)
+                    .unsafe_bitcast[Float32]()
+                    .unsafe_offset(column_of[properties[k]])
                 )
+                for g in range(n):
+                    values[g * width + k] = column.unsafe_offset(
+                        g * len(column_of)
+                    ).unsafe_load[alignment=1]()
+        params.append(param^)
 
-        # order-0 SH -> linear RGB
-        colors.append(
-            (SH_C0 * fp.unsafe_offset(b + idc0)[] + 0.5).clamp(0.0, 1.0)
-        )
-        colors.append(
-            (SH_C0 * fp.unsafe_offset(b + idc1)[] + 0.5).clamp(0.0, 1.0)
-        )
-        colors.append(
-            (SH_C0 * fp.unsafe_offset(b + idc2)[] + 0.5).clamp(0.0, 1.0)
-        )
-
-        # logit -> probability
-        opacities.append(1.0 / (1.0 + exp(-fp.unsafe_offset(b + iop)[])))
-
-    return PlyGaussians(
-        count=n_verts,
-        means=means^,
-        quats=quats^,
-        scales=scales^,
-        colors=colors^,
-        opacities=opacities^,
-        sh=sh^,
-        sh_coeffs=sh_coeffs,
-        sh_degree=sh_degree,
+    # Some tools write zeros for a gaussian that is not rotated.
+    with params[1].data.map_to_host() as quats:
+        for g in range(n):
+            var is_zero = True
+            for k in range(4):
+                is_zero = is_zero and quats[g * 4 + k] == 0.0
+            if is_zero:
+                quats[g * 4 + 3] = 1.0
+    return GaussianModel(
+        n,
+        sh_degree,
+        params[0].copy(),
+        params[1].copy(),
+        params[2].copy(),
+        params[3].copy(),
+        params[4].copy(),
     )
+
+
+def _property_names(n_coeffs: Int) -> List[List[String]]:
+    """The property that stores each value of each of `model.parameters()`."""
+    var sh: List[String] = ["f_dc_0", "f_dc_1", "f_dc_2"]
+    for i in range(n_coeffs - 1):
+        for channel in range(3):
+            sh.append(String("f_rest_", channel * (n_coeffs - 1) + i))
+    return [
+        ["x", "y", "z"],
+        ["rot_1", "rot_2", "rot_3", "rot_0"],
+        ["scale_0", "scale_1", "scale_2"],
+        ["opacity"],
+        sh^,
+    ]

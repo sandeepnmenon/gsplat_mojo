@@ -34,10 +34,11 @@ Done when every parameter's gradient passes both checks. Met: see the README.
 - [x] COLMAP and image loading
 - [x] L1 + SSIM loss, Adam, learning-rate schedule
 - [x] Densification, pruning and opacity reset
-- [ ] PLY export, PSNR/SSIM evaluation, `train` and `render` commands
+- [x] PLY export, PSNR/SSIM evaluation, `train` and `render` commands
 
 Done when a Mip-NeRF 360 scene trains to published 3DGS quality. The
-whole loop is native Mojo.
+whole loop is native Mojo. Met: the garden scene reaches 27.45 dB, and 27.41 dB
+in the paper (see the README).
 
 ## 4. First release
 

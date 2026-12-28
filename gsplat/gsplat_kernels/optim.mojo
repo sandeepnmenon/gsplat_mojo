@@ -31,16 +31,24 @@ struct Parameter(Copyable, Movable):
         self.grad = grad.copy()
 
     def __init__(out self, ctx: DeviceContext, values: List[Float32]) raises:
-        self.data = ctx.enqueue_create_buffer[DTYPE](len(values))
-        with self.data.map_to_host() as host:
-            for i in range(len(values)):
-                host[i] = values[i]
+        self.data = upload(ctx, values)
         self.grad = zeros_like(ctx, self.data)
 
     def __init__(out self, ctx: DeviceContext, size: Int) raises:
         """Values to be filled in, and a zero gradient."""
         self.data = ctx.enqueue_create_buffer[DTYPE](size)
         self.grad = zeros_like(ctx, self.data)
+
+
+def upload[
+    dtype: DType
+](ctx: DeviceContext, values: List[Scalar[dtype]]) raises -> DeviceBuffer[
+    dtype
+]:
+    var buf = ctx.enqueue_create_buffer[dtype](len(values))
+    ctx.enqueue_copy(buf, values.unsafe_ptr())
+    ctx.synchronize()
+    return buf^
 
 
 def zeros_like(
@@ -51,12 +59,36 @@ def zeros_like(
     return zeros^
 
 
-@fieldwise_init
 struct ParamGroup(Copyable, Movable):
-    """A parameter and its learning rate, which may change between steps."""
+    """A parameter and its learning rate, which may change between steps.
+
+    The first `n_first` of every `row_size` values can have a different rate
+    from the rest.
+    """
 
     var param: Parameter
     var lr: Float64
+    var row_size: Int
+    var n_first: Int
+    var lr_rest: Float64
+
+    def __init__(out self, param: Parameter, lr: Float64):
+        self = Self(param, lr, row_size=1, n_first=1, lr_rest=lr)
+
+    def __init__(
+        out self,
+        param: Parameter,
+        lr: Float64,
+        *,
+        row_size: Int,
+        n_first: Int,
+        lr_rest: Float64,
+    ):
+        self.param = param.copy()
+        self.lr = lr
+        self.row_size = row_size
+        self.n_first = n_first
+        self.lr_rest = lr_rest
 
 
 struct Adam(Movable):
@@ -117,6 +149,9 @@ struct Adam(Movable):
                 Float32(1.0 - beta1),
                 Float32(1.0 - beta2),
                 Float32(group.lr / bias_correction1),
+                Float32(group.lr_rest / bias_correction1),
+                Int32(group.row_size),
+                Int32(group.n_first),
                 Float32(sqrt(bias_correction2)),
                 Float32(self.eps),
                 grid_dim=ceildiv(size, TPB),
@@ -132,6 +167,9 @@ def adam_update(
     one_minus_beta1: Float32,
     one_minus_beta2: Float32,
     step_size: Float32,
+    step_size_rest: Float32,
+    row_size: Int32,
+    n_first: Int32,
     bias_correction2_sqrt: Float32,
     eps: Float32,
 ):
@@ -149,7 +187,8 @@ def adam_update(
     exp_avg_sq[i] += one_minus_beta2 * (g * g - exp_avg_sq[i])
     var m: Float32 = exp_avg[i]
     var v: Float32 = exp_avg_sq[i]
-    param[i] -= step_size * m / (sqrt(v) / bias_correction2_sqrt + eps)
+    var size = step_size if Int32(i) % row_size < n_first else step_size_rest
+    param[i] -= size * m / (sqrt(v) / bias_correction2_sqrt + eps)
 
 
 def exponential_lr(
